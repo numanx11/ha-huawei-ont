@@ -1,0 +1,24 @@
+<!-- SYNTHETIC FIXTURE: written by hand, not a copy of a device page. The stOpticInfo and stOLTOpticInfo records follow the layout captured on the reference device (16 and 4 arguments; every stOpticInfo argument a string literal whose characters other than letters and digits are \xNN escapes, the decimal point included, as on the reference device, see tests/fixtures/README.md); every value is made up, the module serial number included. -->
+<!DOCTYPE html>
+<html>
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+<script language="JavaScript" src="/resource/common/util.js"></script>
+<script language="JavaScript" type="text/javascript">
+// new stOpticInfo("commented\x20out", "ok", "\x209\x2e99", "\x2d1\x2e00", "3300", "40", "10", "\x2d\x2d", "\x2d\x2d", "", "", "0", "0", "0", "0", "0")
+var opticInfos = new Array(new stOpticInfo("InternetGatewayDevice\x2eX\x5fHW\x5fDEBUG\x2eAMP\x2eOptic", "ok", "\x205\x2e12", "\x2d21\x2e73", "3297", "48", "9", "\x2d\x2d", "\x2d\x2d", "InternetGatewayDevice\x2eX\x5fHW\x5fDEBUG\x2eAMP\x2eOptic", "SYNTHSN000001\x20\x20", "210601", "1310", "1490", "20", "0"), null);
+var oltOpticInfos = new Array(new stOLTOpticInfo("InternetGatewayDevice.X_HW_DEBUG.AMP.OLTOptic", "N1", "\x2d\x2d", 30303031), new stOLTOpticInfo("InternetGatewayDevice.X_HW_DEBUG.AMP.OLTOptic", "\x2d\x2d", "\x2d\x2d", ""), null);
+
+function showOptic() {
+  var info = opticInfos[0];
+  document.getElementById('txpower').innerHTML = info.TxPower + ' dBm';
+}
+</script>
+</head>
+<body onload="showOptic();">
+<table id="opticinfo">
+  <tr><td>Tx optical power</td><td id="txpower"></td></tr>
+  <tr><td>Rx optical power</td><td id="rxpower"></td></tr>
+</table>
+</body>
+</html>

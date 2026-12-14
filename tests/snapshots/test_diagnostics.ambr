@@ -1,0 +1,83 @@
+# serializer version: 1
+# name: test_diagnostics
+  dict({
+    'actions': dict({
+      'declared': list([
+        'power_saving',
+        'restart',
+        'status_leds',
+      ]),
+      'last': None,
+      'last_restart_check': None,
+    }),
+    'client': dict({
+      'last_logout': 'confirmed',
+      'last_logout_confirmed': True,
+      'last_logout_token_shape': 'verified',
+      'login_profile': 'form_base64',
+      'scope': 'coordinator',
+    }),
+    'coordinator': dict({
+      'last_error': None,
+      'last_update_success': True,
+      'login_paused': False,
+      'restart_owner': False,
+      'restart_pending': False,
+      'update_interval_seconds': 300.0,
+    }),
+    'device': dict({
+      'hardware_version_reported': True,
+      'model': 'HN8010Ts',
+      'serial_number_reported': True,
+      'software_version_reported': True,
+    }),
+    'enrollment': dict({
+      'logout': 'confirmed',
+      'logout_token_shape': 'verified',
+    }),
+    'entry': dict({
+      'default_address': True,
+      'enrolled_login_profile': 'form_base64',
+      'enrolled_model': 'HN8010Ts',
+      'enrolled_registry_entry': 'hn8010ts_common5',
+      'halted': None,
+      'identified_by_serial': True,
+      'polling_disabled': False,
+      'transport': 'http_acknowledged',
+    }),
+    'lan_port': dict({
+      'duplex': 'full',
+      'link_up': True,
+      'speed_mbps': 10000,
+    }),
+    'library_version': '0.1.0',
+    'line': dict({
+      'link_seconds': 86400,
+      'link_up_since_reported': True,
+      'pon_mode': 'symmetric_10g_gpon',
+      'pon_state': 'operation',
+    }),
+    'link_up': True,
+    'optical': dict({
+      'bias_current_ma': 9.0,
+      'rx_power_dbm': -21.73,
+      'supply_voltage_v': 3.297,
+      'temperature_c': 48.0,
+      'tx_power_dbm': 5.12,
+      'unexpected_representation': list([
+      ]),
+    }),
+    'pon_state': 'operation',
+    'settings': dict({
+      'power_saving': False,
+      'status_leds': True,
+    }),
+    'system': dict({
+      'cpu_temperature_c': 58.0,
+      'cpu_usage_percent': 23.0,
+      'memory_usage_percent': 41.0,
+    }),
+    'unexpected_representation': list([
+    ]),
+  })
+# ---

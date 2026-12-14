@@ -1,0 +1,328 @@
+{
+  "config": {
+    "abort": {
+      "already_configured": "This ONT is already configured. To change its address or login, use Reconfigure on the existing entry.",
+      "already_in_progress": "An ONT is being set up already. Try again in a moment.",
+      "cannot_identify": "An ONT that does not report a serial number cannot be told apart from another one (two addresses may reach the same ONT), so it can only be configured as the only ONT. Nothing was sent.",
+      "entry_changed": "The entry was changed meanwhile (for example by a reconfiguration). Nothing was sent; open the flow again.",
+      "hold_not_cleared": "Home Assistant could not update its login record on disk, so the entry was not changed. Check the storage of your Home Assistant installation and try again.",
+      "identity_unverified": "The ONT did not report its serial number, so Home Assistant cannot confirm it is the configured ONT. Nothing was changed.",
+      "reauth_successful": "Re-authentication was successful.",
+      "reconfigure_successful": "Re-configuration was successful.",
+      "wrong_device": "This address leads to a different ONT: its serial number does not match the configured one. Nothing was changed. If the ONT was replaced, delete this entry and add the new ONT."
+    },
+    "error": {
+      "account_locked": "The ONT reports that logins are blocked after failed attempts. Wait a few minutes before trying again.",
+      "cannot_connect": "Could not reach the ONT at this URL.",
+      "certificate_mismatch": "The ONT's certificate does not match the fingerprint. Nothing was sent. Check the address, or confirm the new certificate's fingerprint.",
+      "certificate_unconfirmed": "The ONT presents a certificate with the SHA-256 fingerprint {fingerprint}. Compare it with the fingerprint your browser shows for the same address; if it matches, paste it into the fingerprint field and submit again.",
+      "earlier_failures": "The ONT's login page shows earlier failed logins (its failure counters are not zero), so no password was sent: adding an ONT needs a clean account. Do not log in to test it; check the counters without a password (python -m huawei_ont inspect) and wait until the ONT resets them, then try again.",
+      "hold_not_saved": "Home Assistant could not record the login attempt on disk, so it did not send the password. Check the storage of your Home Assistant installation.",
+      "http_not_allowed": "Plain http:// sends the password readable on the network. Tick the box to accept that, or use https://.",
+      "invalid_auth": "The ONT rejected the username or password (its failed-login counter went up). After a few failed attempts (usually three) the ONT locks the account for a while, so check the label before trying again.",
+      "invalid_auth_locked": "The ONT rejected the username or password, and this failure locked the account for a while. Wait until the ONT's web interface accepts logins again, check the label, then try again.",
+      "invalid_fingerprint": "Enter the certificate's SHA-256 fingerprint: 64 hexadecimal digits, with or without colons.",
+      "invalid_password": "Enter the password exactly as the ONT's login page accepts it: not empty, printable ASCII characters only (spaces are kept), and not longer than the login page allows. Nothing was sent.",
+      "invalid_url": "Enter a valid http:// or https:// URL.",
+      "invalid_username": "Enter the username exactly as the ONT's login page accepts it: not empty, printable ASCII characters only (spaces are kept). Nothing was sent.",
+      "last_attempt": "One more failed login would lock the ONT's account (a failed-login counter is one below the lockout), so no password was sent. Do not log in to test it: check the counters without a password (python -m huawei_ont inspect) and wait until the ONT resets them, then try again.",
+      "lock_policy": "The ONT's login page shows another lockout threshold than the verified capture (3 failed logins), so no password was sent: adding an ONT needs the captured first-run baseline. Do not log in to test it; check the login page without a password (python -m huawei_ont inspect) and report it.",
+      "login_outcome_unknown": "The password was sent, but the ONT's answer was lost or not recognized, or the logout could not be confirmed, so Home Assistant cannot tell whether the ONT counted the attempt or kept a session open. No further login is sent to any ONT until you check the ONT and confirm the repair issue (Settings → Repairs).",
+      "login_page_changed": "The login page at this address shows a different model or login procedure than the one configured, so nothing was sent.",
+      "login_paused": "Logins are paused: an earlier login was not confirmed as settled. Nothing was sent. Check the ONT and confirm the repair issue (Settings → Repairs) first.",
+      "login_unverified": "The ONT's login page belongs to a model (or variant) without a verified entry in this integration, so no password was sent. See \"Supported devices\" in the documentation.",
+      "password_rejected": "The ONT proved the stored password wrong, so it is not sent again. Enter the current password.",
+      "password_required": "The address or certificate settings changed: enter the password again, so it is only sent where you intend.",
+      "restarting": "An ONT was just restarted from Home Assistant; nothing is sent to any ONT until the restart is checked on the device (about three minutes). Nothing was sent; try again then.",
+      "session_lost": "The ONT ended the session while it was being read, usually because someone logged in to its web interface. Try again.",
+      "unknown": "Unexpected error. Check the logs for details.",
+      "unsupported": "The ONT answered, but its login page, its answer without a session or its login token does not match the verified entry (or its status pages could not be read), so no password was sent if one of those checks failed. Please open an issue with the output of `python -m huawei_ont inspect` (sends no password)."
+    },
+    "step": {
+      "reauth_confirm": {
+        "data": {
+          "password": "Password",
+          "username": "Username"
+        },
+        "data_description": {
+          "password": "The ONT locks the account for a while after a few failed attempts (usually three). Home Assistant sends it once and never retries a rejected password.",
+          "username": "The web login of the ONT, usually printed on its label."
+        },
+        "description": "The ONT rejected the stored username or password (its failed-login counter went up). Enter the current login of {name}. No login is sent with the old credentials, also after a restart, so the account is not locked.",
+        "title": "Log in to the ONT again"
+      },
+      "reconfigure": {
+        "data": {
+          "allow_http": "Allow plain HTTP",
+          "certificate_fingerprint": "Certificate fingerprint (SHA-256)",
+          "password": "Password",
+          "url": "URL",
+          "username": "Username"
+        },
+        "data_description": {
+          "allow_http": "Required for http:// addresses. The ONT's own login page sends the password base64 encoded, readable by anyone on the network path, and over plain HTTP nothing can prove that the device answering is your ONT before the password is sent: that guarantee has to come from the network path. Tick it only for a direct, exclusive link to the ONT (for example a dedicated interface or VLAN that only the ONT can use). Not used for https://, which needs the certificate fingerprint instead.",
+          "certificate_fingerprint": "For https:// addresses: the SHA-256 fingerprint of the ONT's certificate, as your browser's certificate viewer shows it. Every connection is checked against it before anything is sent. Leave empty to be shown the fingerprint the ONT presents, and compare it with your browser's.",
+          "password": "Leave empty to keep the current password. Required when the address or certificate settings change.",
+          "url": "Address of the ONT's web interface. Most Huawei ONTs use http://192.168.100.1; use https:// if your ONT offers it.",
+          "username": "The web login of the ONT, usually printed on its label."
+        },
+        "description": "Change how Home Assistant reaches the ONT. The new settings are checked by logging in once; the login page must show the same model and the ONT the same serial number. This also resumes an entry that stopped.",
+        "title": "Reconfigure the ONT"
+      },
+      "user": {
+        "data": {
+          "allow_http": "Allow plain HTTP",
+          "certificate_fingerprint": "Certificate fingerprint (SHA-256)",
+          "password": "Password",
+          "url": "URL",
+          "username": "Username"
+        },
+        "data_description": {
+          "allow_http": "Required for http:// addresses. The ONT's own login page sends the password base64 encoded, readable by anyone on the network path, and over plain HTTP nothing can prove that the device answering is your ONT before the password is sent: that guarantee has to come from the network path. Tick it only for a direct, exclusive link to the ONT (for example a dedicated interface or VLAN that only the ONT can use). Not used for https://, which needs the certificate fingerprint instead.",
+          "certificate_fingerprint": "For https:// addresses: the SHA-256 fingerprint of the ONT's certificate, as your browser's certificate viewer shows it. Every connection is checked against it before anything is sent. Leave empty to be shown the fingerprint the ONT presents, and compare it with your browser's.",
+          "password": "The ONT locks the account for a while after a few failed attempts (usually three). Home Assistant sends it once and never retries a rejected password.",
+          "url": "Address of the ONT's web interface. Most Huawei ONTs use http://192.168.100.1; use https:// if your ONT offers it.",
+          "username": "The web login of the ONT, usually printed on its label."
+        },
+        "description": "Home Assistant logs in to the ONT's web interface once to check the settings (that reading is shown right away), then every five minutes reads its status pages and logs out again. The ONT allows one administrator at a time: while you use its web interface yourself, disable polling for this entry.",
+        "title": "Connect to a Huawei ONT"
+      }
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "lan_link": {
+        "name": "LAN port link"
+      },
+      "pon_link": {
+        "name": "PON link"
+      }
+    },
+    "sensor": {
+      "bias_current": {
+        "name": "Laser bias current"
+      },
+      "cpu_temperature": {
+        "name": "CPU temperature"
+      },
+      "cpu_usage": {
+        "name": "CPU usage"
+      },
+      "lan_duplex": {
+        "name": "LAN port duplex",
+        "state": {
+          "full": "Full duplex",
+          "half": "Half duplex"
+        }
+      },
+      "lan_speed": {
+        "name": "LAN port speed"
+      },
+      "line_protocol": {
+        "name": "Line protocol",
+        "state": {
+          "gpon": "GPON",
+          "symmetric_10g_gpon": "Symmetric 10G-GPON (XGS-PON)"
+        }
+      },
+      "memory_usage": {
+        "name": "Memory usage"
+      },
+      "pon_link_since": {
+        "name": "PON link up since"
+      },
+      "pon_state": {
+        "name": "PON registration state",
+        "state": {
+          "emergency_stop": "Emergency stop (O7)",
+          "initial": "Initial (O1)",
+          "intermittent_los": "Intermittent loss of signal (O6)",
+          "operation": "Operation (O5)",
+          "ranging": "Ranging (O4)",
+          "serial_number": "Serial number (O3)",
+          "standby": "Standby (O2)"
+        }
+      },
+      "rx_power": {
+        "name": "Rx optical power"
+      },
+      "supply_voltage": {
+        "name": "Optical module supply voltage"
+      },
+      "temperature": {
+        "name": "Optical module temperature"
+      },
+      "tx_power": {
+        "name": "Tx optical power"
+      }
+    },
+    "switch": {
+      "power_saving": {
+        "name": "Power saving"
+      },
+      "status_leds": {
+        "name": "Status LEDs"
+      }
+    }
+  },
+  "exceptions": {
+    "account_locked": {
+      "message": "The ONT reports that logins are blocked after failed attempts; waiting for the lock to expire."
+    },
+    "action_not_applied": {
+      "message": "The ONT did not apply the change: its page still shows the previous setting."
+    },
+    "action_unavailable": {
+      "message": "The ONT's page does not show this setting (or the restart token) the way its verified entry describes, or the model does not support it; nothing was changed."
+    },
+    "action_unconfirmed": {
+      "message": "The change was sent, but the ONT's page did not confirm its effect (or the ONT answered the restart instead of restarting), so the setting shows as unknown. Logins are paused until you check the setting on the ONT and confirm the repair issue."
+    },
+    "cannot_connect": {
+      "message": "Could not reach the ONT: {error}"
+    },
+    "certificate_mismatch": {
+      "message": "The ONT's certificate does not match the pinned fingerprint; nothing was sent."
+    },
+    "credentials_rejected": {
+      "message": "The ONT rejected the stored credentials; no login is sent with them until new ones are entered (re-authentication)."
+    },
+    "enrollment_incomplete": {
+      "message": "The entry lacks the record of which model and login procedure its ONT showed when it was added; nothing is sent until it is reconfigured."
+    },
+    "entry_changed": {
+      "message": "The entry changed while this update waited (for example a reconfiguration); nothing was sent. The entry reloads with its new settings."
+    },
+    "halted": {
+      "message": "Polling of this ONT stopped for good (see the repair issue); reconfigure the entry to resume."
+    },
+    "hold_not_cleared": {
+      "message": "The login pause could not be removed from Home Assistant's storage, so logins stay paused. Check the storage of your Home Assistant installation and confirm the repair issue again."
+    },
+    "hold_not_saved": {
+      "message": "The login attempt could not be recorded on disk, so no password was sent."
+    },
+    "identity_unverified": {
+      "message": "The ONT did not report its serial number, so the reading was not used and polling stopped; reconfigure the entry."
+    },
+    "insecure_transport": {
+      "message": "The entry's address needs either an accepted plain HTTP connection or an HTTPS certificate fingerprint; reconfigure it."
+    },
+    "invalid_auth": {
+      "message": "The ONT rejected the username or password."
+    },
+    "invalid_credentials": {
+      "message": "The stored username or password cannot be sent the way the ONT's login page would (empty, too long or not printable ASCII); nothing was sent. Enter new credentials."
+    },
+    "last_attempt": {
+      "message": "One more failed login would lock the ONT's account, so nothing was sent; check its counters without a password (python -m huawei_ont inspect) and wait until they reset."
+    },
+    "login_outcome_unknown": {
+      "message": "A login to the ONT was not confirmed as settled; logins are paused until the repair issue is confirmed."
+    },
+    "login_page_changed": {
+      "message": "The login page no longer matches the verified entry recorded at setup (another model, variant or login procedure); nothing was sent and polling stopped."
+    },
+    "login_paused": {
+      "message": "Logins are paused until the repair issue about an unsettled login is confirmed; nothing was sent."
+    },
+    "login_unverified": {
+      "message": "The ONT's model or variant has no verified entry; nothing was sent."
+    },
+    "parse_error": {
+      "message": "The ONT returned a page that could not be read: {error}"
+    },
+    "restarting": {
+      "message": "An ONT is restarting from Home Assistant; nothing is sent to any ONT until the restart is checked on the device (about three minutes after it was sent). Nothing was sent."
+    },
+    "session_lost": {
+      "message": "The ONT ended the web session while it was being read; trying again at the next update."
+    },
+    "session_not_owned": {
+      "message": "The ONT accepted the login without a session cookie; this firmware's session handling is not supported, so polling stopped."
+    },
+    "unknown_error": {
+      "message": "Unexpected error while reading the ONT: {error}"
+    },
+    "unsupported": {
+      "message": "The web interface of this ONT does not match its verified entry: {error}"
+    },
+    "waiting_for_first_update": {
+      "message": "No reading yet: setting up never logs in, the first poll reads the ONT."
+    },
+    "wrong_device": {
+      "message": "The configured address now leads to a different ONT; polling stopped."
+    }
+  },
+  "issues": {
+    "enrollment_incomplete": {
+      "title": "{name} needs to be reconfigured",
+      "description": "The entry {name} does not record which model and login procedure its ONT showed when it was added (an entry created by an earlier version). Without that record Home Assistant cannot check the login page before sending the password, so it sends nothing. Reconfigure the entry: that logs in once, attended, and records it."
+    },
+    "halted": {
+      "title": "{name} stopped",
+      "description": "Polling of {name} stopped because of a condition that needs your attention, and no login is sent. Reconfigure the entry to resume."
+    },
+    "identity_unverified": {
+      "title": "{name} no longer reports its serial number",
+      "description": "The ONT at the address of {name} answered without its serial number, so Home Assistant cannot confirm it is the configured ONT. Polling stopped and no values were recorded from it. Reconfigure the entry (it checks the serial number again) to resume."
+    },
+    "login_page_changed": {
+      "title": "The login page of {name} changed",
+      "description": "The login page at the address of {name} no longer matches the verified entry recorded when it was set up (another model or variant, or a changed login procedure, for example after a firmware update), so no password was sent and polling stopped. Check the address and whether the ONT's firmware changed; a firmware without a verified entry needs an updated integration. Then reconfigure the entry."
+    },
+    "login_paused": {
+      "title": "Logins to the ONTs are paused",
+      "fix_flow": {
+        "abort": {
+          "hold_changed": "This pause was already resolved or replaced by a newer one. Check the repair issues again.",
+          "hold_not_cleared": "The pause could not be removed from Home Assistant's storage, so logins stay paused. Check the storage of your Home Assistant installation, then confirm again."
+        },
+        "step": {
+          "confirm": {
+            "title": "Resume logins after checking the ONT at {host}",
+            "description": "Home Assistant sent a login to the ONT at {host} but could not confirm that it ended cleanly: the answer was lost or not recognized, Home Assistant stopped mid-login, the logout was not confirmed (after it, the ONT must answer that session's device page with its \"not logged in\" page, and the logout token must have the verified format), or a change you requested (status LEDs, power saving, restart) was sent but its effect could not be confirmed. The ONT may have counted a failed attempt (a few lock the account) or may still hold a session (it allows only one administrator); after an unconfirmed change, check that setting in the ONT's web interface too.\n\nNo login is sent to any ONT until you confirm here; the pause has no time limit. First check the ONT without a password: `python -m huawei_ont inspect` shows its failed-login counters. Wait until a session that may be left open has expired (the ONT's web interface accepts a new login again). Only if the counters leave a safe margin, log in to the web interface yourself with the configured username and password, then log out. If the account is locked, wait until it is not. Then confirm. Logins resume at the next update."
+          }
+        }
+      }
+    },
+    "login_paused_restart": {
+      "title": "A restart of the ONT at {host} was not verified",
+      "fix_flow": {
+        "abort": {
+          "hold_changed": "This pause was already resolved or replaced by a newer one. Check the repair issues again.",
+          "hold_not_cleared": "The pause could not be removed from Home Assistant's storage, so logins stay paused. Check the storage of your Home Assistant installation, then confirm again."
+        },
+        "step": {
+          "confirm": {
+            "title": "Resume logins after checking the ONT at {host}",
+            "description": "Home Assistant sent the restart form to the ONT at {host} but could not establish that the ONT restarted. Either the ONT answered the form instead of restarting, or it dropped the form unanswered (as it does when it restarts) and the check on the device did not prove the restart: within ten minutes the old administrator session must get the ONT's \"not logged in\" page, and the PON link must have come up after the restart (or the ONT must have stopped answering and come back). The check may also have found that the ONT did not restart, or Home Assistant stopped or reloaded the entry before the check. An unanswered form alone proves nothing: the request may have been lost while the ONT kept running, with Home Assistant's session still open. The restart form is never sent again by itself.\n\nNo login is sent to any ONT until you confirm here; the pause has no time limit. Check the ONT: whether it restarted (the PON link time in its web interface), and that no session is left open (wait until its web interface accepts a new login; `python -m huawei_ont inspect` shows its failed-login counters without a password). Log in to the web interface yourself only if the counters leave a safe margin, then log out. Then confirm. Logins resume at the next update; press Restart again if the ONT did not restart."
+          }
+        }
+      }
+    },
+    "login_paused_unreadable": {
+      "title": "Logins to the ONTs are paused",
+      "fix_flow": {
+        "abort": {
+          "hold_changed": "This pause was already resolved or replaced by a newer one. Check the repair issues again.",
+          "hold_not_cleared": "The pause could not be removed from Home Assistant's storage, so logins stay paused. Check the storage of your Home Assistant installation, then confirm again."
+        },
+        "step": {
+          "confirm": {
+            "title": "Resume logins after checking your ONTs",
+            "description": "Home Assistant's record of its last login to an ONT could not be read, so it cannot tell whether that login ended cleanly. No login is sent to any ONT until you confirm here; the pause has no time limit. First check each configured ONT without a password (`python -m huawei_ont inspect` shows its failed-login counters); only if they leave a safe margin, log in to its web interface with the configured username and password and log out. Then confirm. Logins resume at the next update."
+          }
+        }
+      }
+    },
+    "session_not_owned": {
+      "title": "{name}: session handling not supported",
+      "description": "The ONT accepted the login of {name} without a session cookie, so Home Assistant cannot tell its session apart from a browser's and cannot log it out. Polling stopped. This firmware is not supported; delete the entry, or reconfigure it after a firmware change."
+    },
+    "wrong_device": {
+      "title": "{name} now reaches a different ONT",
+      "description": "The address of {name} answers with an ONT whose serial number differs from the configured one, so polling stopped and no values were recorded from it. Reconfigure the entry with the right address; if the ONT was replaced, delete this entry and add the new ONT."
+    }
+  }
+}

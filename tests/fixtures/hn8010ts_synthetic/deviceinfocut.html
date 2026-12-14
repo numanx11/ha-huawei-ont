@@ -1,0 +1,30 @@
+<!-- SYNTHETIC FIXTURE: written by hand, not a copy of a device page. The stDeviceInfo (11 arguments, string literals with \xNN escapes such as "20D2\x2eA") and ONTInfo (3 arguments) records and the cpuUsed, memUsed and CpuTemperature string variables follow the layout captured on the reference device's deviceinfocut.asp (see tests/fixtures/README.md); every value is made up. -->
+<!DOCTYPE html>
+<html>
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+<script language="JavaScript" src="/resource/common/util.js"></script>
+<script language="JavaScript" type="text/javascript">
+var ontPonMode = 'gpon';
+var ontMatchOLTStatus = '0';
+var cpuUsed = '23%';
+var memUsed = '41%';
+var CpuTemperature = '58';
+var ontInfos = new Array(new ONTInfo("InternetGatewayDevice.X_HW_DEBUG.AMP.ONT","12","O5"),null);
+var deviceInfos = new Array(new stDeviceInfo("InternetGatewayDevice\x2eDeviceInfo", "48575443DEADBEEF", "20D2\x2eA", "V5R020C10S120", "HN8010Ts", "HWTCDEADBEEF", "SYNTHETIC\x2dSTRING\x2d32\x2dCHARACTERS\x2dA", "SYNTHETIC\x2dSTRING\x2d32\x2dCHARACTERS\x2dB", "Synthetic\x20description\x20text", "SYNTHETIC\x2dMANUFACTURE\x2dINF", ""), null);
+
+var stateText = { 'o1': 'Initial', 'O1': 'Initial', 'o5': 'Operation', 'O5': 'Operation' };
+
+function showDevice() {
+  document.getElementById('model').innerHTML = deviceInfos[0].Model;
+  document.getElementById('ponstate').innerHTML = stateText[ontInfos[0].State];
+}
+</script>
+</head>
+<body onload="showDevice();">
+<table id="deviceinfo">
+  <tr><td>Model</td><td id="model"></td></tr>
+  <tr><td>PON state</td><td id="ponstate"></td></tr>
+</table>
+</body>
+</html>

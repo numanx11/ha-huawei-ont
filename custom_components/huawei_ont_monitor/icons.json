@@ -1,0 +1,69 @@
+{
+  "entity": {
+    "binary_sensor": {
+      "lan_link": {
+        "default": "mdi:ethernet",
+        "state": {
+          "off": "mdi:ethernet-off"
+        }
+      },
+      "pon_link": {
+        "default": "mdi:check-network-outline",
+        "state": {
+          "off": "mdi:close-network-outline"
+        }
+      }
+    },
+    "sensor": {
+      "bias_current": {
+        "default": "mdi:current-dc"
+      },
+      "cpu_usage": {
+        "default": "mdi:cpu-64-bit"
+      },
+      "lan_duplex": {
+        "default": "mdi:swap-horizontal"
+      },
+      "lan_speed": {
+        "default": "mdi:speedometer"
+      },
+      "line_protocol": {
+        "default": "mdi:wan"
+      },
+      "memory_usage": {
+        "default": "mdi:memory"
+      },
+      "pon_link_since": {
+        "default": "mdi:timer-play-outline"
+      },
+      "pon_state": {
+        "default": "mdi:help-network-outline",
+        "state": {
+          "emergency_stop": "mdi:close-network-outline",
+          "intermittent_los": "mdi:alert-network-outline",
+          "operation": "mdi:check-network-outline"
+        }
+      },
+      "rx_power": {
+        "default": "mdi:download-network-outline"
+      },
+      "tx_power": {
+        "default": "mdi:upload-network-outline"
+      }
+    },
+    "switch": {
+      "power_saving": {
+        "default": "mdi:leaf",
+        "state": {
+          "off": "mdi:leaf-off"
+        }
+      },
+      "status_leds": {
+        "default": "mdi:led-on",
+        "state": {
+          "off": "mdi:led-off"
+        }
+      }
+    }
+  }
+}

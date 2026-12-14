@@ -1,0 +1,198 @@
+# Integration Quality Scale self-assessment.
+# Custom integrations cannot be awarded a tier and hassfest skips this file for
+# them; it is kept to document, rule by rule, how the integration meets the
+# scale (https://developers.home-assistant.io/docs/core/integration-quality-scale).
+rules:
+  # Bronze
+  action-setup:
+    status: exempt
+    comment: |
+      The integration registers no service actions; its switches and its
+      restart button use the entity platforms' own actions.
+  appropriate-polling:
+    status: done
+    comment: |
+      Five minutes. Every poll is a full web login, five page reads in that
+      session and a logout on a device that allows one administrator session and locks the
+      account after failed logins; optical readings change slowly. The cadence is
+      explained in const.py and the README, with how to poll on demand instead.
+  brands:
+    status: done
+    comment: |
+      A neutral fiber icon ships in brand/ (local brand images, Home Assistant
+      2026.3+). No vendor logo is used.
+  common-modules: done
+  config-flow: done
+  config-flow-test-coverage: done
+  dependency-transparency:
+    status: exempt
+    comment: |
+      There is no external dependency. The client library (huawei_ont) is vendored
+      in this open source repository, has no Home Assistant imports, is typed and
+      tested, and is released together with the integration by the release
+      workflow. It is laid out for publication on PyPI (pyproject.toml); until
+      then it cannot be "published on PyPI from a CI pipeline".
+  docs-actions:
+    status: exempt
+    comment: |
+      The integration registers no service actions. The switches and the
+      restart button are documented in the README ("Changing the ONT").
+  docs-conditions:
+    status: exempt
+    comment: The integration provides no conditions.
+  docs-high-level-description: done
+  docs-installation-instructions:
+    status: todo
+    comment: |
+      Written for the Marketplace (HACS built into Home Assistant 2026.11+) as
+      a custom repository and for manual installation from the release
+      archive. Done once the first release has been installed through the
+      Marketplace from the published repository.
+  docs-removal-instructions: done
+  docs-triggers:
+    status: exempt
+    comment: The integration provides no triggers.
+  entity-event-setup:
+    status: exempt
+    comment: Entities only follow the coordinator; they subscribe to no events.
+  entity-unique-id: done
+  has-entity-name: done
+  runtime-data: done
+  test-before-configure: done
+  test-before-setup:
+    status: exempt
+    comment: |
+      Deliberately not done: setting up an entry never logs in, because every
+      login is a credential submission on a device that locks the account and
+      allows one administrator session. The config flow validated the settings
+      with one login and hands its reading to the setup; otherwise entities
+      stay unavailable until the first poll. Terminal conditions stored in the
+      entry and an unaccepted transport fail the setup without any request.
+  unique-config-entry:
+    status: done
+    comment: |
+      The ONT serial number is the unique ID (placeholders are no identity);
+      before any login, a flow aborts if an entry or a pending setup already
+      uses the same host (any scheme or port), or if an entry without serial
+      number exists (it could be any ONT). A duplicate found after login aborts
+      without modifying the existing entry. Two host names for one ONT are only
+      recognized after login, by serial number; the lock and the login pause
+      are shared by all ONTs, so they never overlap.
+
+  # Silver
+  action-exceptions:
+    status: done
+    comment: |
+      Switch and button actions raise translated HomeAssistantError: nothing
+      could be done (paused logins, restarting, an unavailable action, the
+      ONT unreachable), the ONT did not apply the change, or its effect could
+      not be confirmed.
+  config-entry-unloading:
+    status: done
+    comment: |
+      Unloading closes the entry's dedicated web session (also after a failed
+      setup and on shutdown); a logout in flight finishes first (bounded).
+      Tested in tests/test_init.py.
+  docs-configuration-parameters:
+    status: exempt
+    comment: The integration has no options flow.
+  docs-installation-parameters: done
+  entity-unavailable: done
+  integration-owner: done
+  log-when-unavailable: done
+  parallel-updates: done
+  reauthentication-flow: done
+  test-coverage:
+    status: done
+    comment: |
+      98% overall, config flow 100%. Flow and coordinator tests mock the client;
+      tests/test_end_to_end.py runs Home Assistant with the real client against
+      the fake ONT and counts logins on the wire, and the fake ONT checks
+      independent wire vectors, not the production encoders.
+
+  # Gold
+  devices: done
+  diagnostics:
+    status: done
+    comment: |
+      Built from a closed allowlist of typed values (readings, enums, booleans,
+      fixed page identifiers, the transport mode and error categories; the
+      model only from a fixed list, versions as flags). Nothing is copied in
+      bulk from the device or the entry; tests inject canaries into unknown
+      fields, versions, the fingerprint, free text and future entry data.
+  discovery-update-info:
+    status: exempt
+    comment: The ONT cannot be discovered (see discovery).
+  discovery:
+    status: exempt
+    comment: |
+      Huawei ONTs announce nothing on the LAN (no mDNS, SSDP or DHCP name that
+      identifies them); in bridge mode the web interface is only reachable at the
+      fixed management address, which is the default of the config flow.
+  docs-data-update: done
+  docs-examples: done
+  docs-known-limitations:
+    status: done
+    comment: |
+      Covers the single administrator session, the login pause after an
+      unsettled login (no timer, cleared only by the owner's repair
+      confirmation), lockouts and the never-spent last attempt, rejected
+      credentials, stopped entries, login pages that do not show the verified
+      procedure, non-ASCII passwords, host aliases, the independent developer
+      tool and old TLS.
+  docs-supported-devices: done
+  docs-supported-functions: done
+  docs-troubleshooting:
+    status: done
+    comment: |
+      Includes the paused-logins repair, stopped entries, certificate
+      mismatches and the password-free `inspect` tool for unsupported
+      firmwares. Sharing guidance is limited to what is actually safe
+      (diagnostics allowlist, structural summary of fixed categories).
+  docs-use-cases: done
+  dynamic-devices:
+    status: exempt
+    comment: Each config entry is a single, fixed device.
+  entity-category: done
+  entity-device-class: done
+  entity-disabled-by-default: done
+  entity-translations: done
+  exception-translations: done
+  icon-translations: done
+  reconfiguration-flow:
+    status: done
+    comment: |
+      The new address must show the same model on its login page (before any
+      credential), lead to the same ONT (positive serial number match for
+      identified entries) and may not be another entry's; a changed address or
+      certificate setting requires the password again. The flow aborts if the
+      entry changed since its form was shown. It also resumes a stopped entry.
+  repair-issues:
+    status: done
+    comment: |
+      A fixable issue per login pause (unique ID per pause) explains it; only
+      its confirmation step clears that very pause, under the lock (ignoring
+      or deleting the issue clears nothing). Non-fixable issues explain why an
+      entry stopped (another ONT, unverifiable identity, changed login page,
+      sessions without cookie) until it is reconfigured.
+  stale-devices:
+    status: exempt
+    comment: Each config entry is a single, fixed device.
+
+  # Platinum
+  async-dependency:
+    status: done
+    comment: |
+      The library is asyncio based; the only CPU-bound step (PBKDF2, with a
+      bounded iteration count) runs in an executor.
+  inject-websession:
+    status: done
+    comment: |
+      The library takes the session from the caller. The integration creates a
+      dedicated aiohttp session per entry and per flow (not Home Assistant's
+      shared one) because it needs a connector of its own: a fresh connection
+      for every request (force_close, so the login never rides on a reused
+      connection), the pinned certificate fingerprint (the only HTTPS mode),
+      and a cookie jar that stores nothing. It is closed on unload, failed setup, flow exit and
+      shutdown.
+  strict-typing: done

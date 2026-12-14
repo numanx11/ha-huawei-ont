@@ -1,0 +1,49 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Attach the integration archive
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag matches every version
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version="${TAG#v}"
+          manifest=$(jq -r .version custom_components/huawei_ont_monitor/manifest.json)
+          project=$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)
+          library=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' custom_components/huawei_ont_monitor/huawei_ont/__init__.py)
+          for found in "$manifest" "$project" "$library"; do
+            if [ "$found" != "$version" ]; then
+              echo "::error::Tag $TAG does not match version $found"
+              exit 1
+            fi
+          done
+          grep -Fq "## [$version] - " CHANGELOG.md \
+            || { echo "::error::CHANGELOG.md has no dated entry for $version"; exit 1; }
+      - name: Build the archive
+        run: |
+          cmp LICENSE custom_components/huawei_ont_monitor/LICENSE
+          cd custom_components/huawei_ont_monitor
+          zip -r -X "$RUNNER_TEMP/huawei_ont_monitor.zip" . -x '*/__pycache__/*' '*.pyc'
+      - name: Check the archive contents
+        run: |
+          unzip -l "$RUNNER_TEMP/huawei_ont_monitor.zip"
+          for file in manifest.json LICENSE huawei_ont/__init__.py translations/en.json; do
+            unzip -l "$RUNNER_TEMP/huawei_ont_monitor.zip" "$file" > /dev/null \
+              || { echo "::error::$file missing from the archive"; exit 1; }
+          done
+      - name: Upload it to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" "$RUNNER_TEMP/huawei_ont_monitor.zip" --clobber

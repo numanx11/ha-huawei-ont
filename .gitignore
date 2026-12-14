@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Virtual environments and tool caches
+.venv/
+venv/
+.cache/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Output of the dump tool: review and redact before sharing
+ont-dump*/
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+.audit/

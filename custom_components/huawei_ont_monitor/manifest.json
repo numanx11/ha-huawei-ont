@@ -1,0 +1,14 @@
+{
+  "domain": "huawei_ont_monitor",
+  "name": "Huawei ONT",
+  "categories": ["computers_network.monitoring"],
+  "codeowners": ["@numanx11"],
+  "config_flow": true,
+  "connectivity": ["network"],
+  "documentation": "https://github.com/numanx11/ha-huawei-ont",
+  "integration_type": "device",
+  "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/numanx11/ha-huawei-ont/issues",
+  "requirements": [],
+  "version": "0.1.0"
+}

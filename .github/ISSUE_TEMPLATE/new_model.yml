@@ -1,0 +1,44 @@
+name: Support for a new model or firmware
+description: Describe an ONT that does not work (yet), without sharing its pages.
+labels: ["new model"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Only the HN8010Ts (CfgMode COMMON5, English) has a verified registry entry so far; another model or variant is added after its pages have been checked against an owner capture (see CONTRIBUTING.md, "Proposing a model"). Please run `python -m huawei_ont inspect --url <address>` first (see "Help support more models" in the README). It sends no password. Paste only its `login_page` part (fixed categories, counts and yes/no values); keep `local_only` (your counters) to yourself. Never attach credentials, cookies, tokens, browser HAR files or page dumps: on a model with a verified entry, `summary.json` from `dump` describes the structure with fixed categories only; the full pages stay on your computer.
+  - type: input
+    id: model
+    attributes:
+      label: ONT model
+    validations:
+      required: true
+  - type: input
+    id: firmware
+    attributes:
+      label: Firmware version
+    validations:
+      required: true
+  - type: dropdown
+    id: pon
+    attributes:
+      label: PON type
+      options: [GPON, XGS-PON, XG-PON, EPON, 10G-EPON, Do not know]
+  - type: textarea
+    id: inspect
+    attributes:
+      label: The `login_page` part of `python -m huawei_ont inspect`
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happens?
+      description: The error in Home Assistant or of the tool, if any.
+  - type: textarea
+    id: summary
+    attributes:
+      label: summary.json (optional)
+      description: Only if you ran `dump`. It contains structure only (no values from your device); look it over before attaching.
+    validations:
+      required: false

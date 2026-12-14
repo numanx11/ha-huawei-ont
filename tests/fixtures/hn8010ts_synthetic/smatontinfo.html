@@ -1,0 +1,39 @@
+<!-- SYNTHETIC FIXTURE: written by hand, not a copy of a device page. The variables follow the scopes captured on the reference device's smatontinfo.asp (see tests/fixtures/README.md): gponStatus at page level; ontPonMode at page level as a generic default and again inside the function GetAccessMode (the protocol the web interface shows); LinkTime only inside the function GetLinkTime; a 4-argument GEInfo record. Every value and every function body is made up. -->
+<!DOCTYPE html>
+<html>
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+<script language="JavaScript" src="/resource/common/util.js"></script>
+<script language="JavaScript" type="text/javascript">
+var gponStatus = 'O5';
+var ontPonMode = 'gpon';
+var lanPorts = new Array(new GEInfo("InternetGatewayDevice.X_HW_DEBUG.AMP.LANPort.1.CommonConfig","1","4","1"), null);
+
+function GetAccessMode() {
+  var ontPonMode = 'Symmetric\x2010g\x2dgpon';
+  return ontPonMode.toUpperCase();
+}
+
+function GetLinkTime() {
+  var LinkTime = '86400';
+  return upTime(parseInt(LinkTime, 10));
+}
+
+function upTime(seconds) {
+  var days = Math.floor(seconds / 86400);
+  return days + ' d';
+}
+
+function showLine() {
+  document.getElementById('line').innerHTML = GetAccessMode();
+  document.getElementById('uptime').innerHTML = GetLinkTime();
+}
+</script>
+</head>
+<body onload="showLine();">
+<table id="smartinfo">
+  <tr><td>Line</td><td id="line"></td></tr>
+  <tr><td>Up since</td><td id="uptime"></td></tr>
+</table>
+</body>
+</html>

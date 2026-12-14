@@ -1,0 +1,11 @@
+name: Feature request
+description: Suggest a new entity or behavior.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: feature
+    attributes:
+      label: What would you like?
+      description: Which value or behavior, and why. If it is a value the ONT's web interface shows, name the page.
+    validations:
+      required: true

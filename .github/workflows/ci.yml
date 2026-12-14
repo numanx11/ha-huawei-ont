@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+        with:
+          python-version: "3.14"
+          activate-environment: true
+      - run: uv pip install -r requirements_dev.txt -e .
+      - run: ruff check --output-format=github .
+      - run: ruff format --check .
+      - run: pre-commit run --all-files --show-diff-on-failure check-json
+      - run: pre-commit run --all-files --show-diff-on-failure check-yaml
+      - name: The component ships the license (HACS copies only that directory)
+        run: cmp LICENSE custom_components/huawei_ont_monitor/LICENSE
+
+  typing:
+    name: Type check (mypy strict)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+        with:
+          python-version: "3.14"
+          activate-environment: true
+      - run: uv pip install -r requirements_dev.txt -e .
+      - run: mypy
+
+  tests:
+    name: Tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The Python version(s) the pinned Home Assistant release requires.
+        # requirements_test.txt pins exactly the minimum release declared in
+        # hacs.json, so this job tests the advertised installation floor.
+        python-version: ["3.14"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+        with:
+          python-version: ${{ matrix.python-version }}
+          activate-environment: true
+      - run: uv pip install -r requirements_test.txt -e .
+      - name: The tested Home Assistant release is the declared minimum
+        run: |
+          minimum=$(jq -r .homeassistant hacs.json)
+          tested=$(python -c "from homeassistant.const import __version__; print(__version__)")
+          if [ "$minimum" != "$tested" ]; then
+            echo "::error::hacs.json declares $minimum, tests run on $tested"
+            exit 1
+          fi
+      - run: pytest --cov --cov-report=term-missing --cov-report=xml
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: coverage-${{ matrix.python-version }}
+          path: coverage.xml
+          if-no-files-found: ignore
+
+  library:
+    name: Library without Home Assistant (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.14"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+        with:
+          python-version: ${{ matrix.python-version }}
+          activate-environment: true
+      - name: Build the library on its own
+        run: uv build --wheel --out-dir dist
+      - name: Install it without Home Assistant and run the tool
+        run: |
+          uv pip install dist/*.whl
+          cd "$RUNNER_TEMP"
+          python -c "import huawei_ont, sys; assert 'homeassistant' not in sys.modules"
+          python -m huawei_ont --help
+          huawei-ont parse --help

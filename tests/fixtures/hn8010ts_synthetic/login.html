@@ -1,0 +1,81 @@
+<!-- SYNTHETIC FIXTURE: written by hand for this project's tests, with no code from any device. It uses the variable names, element IDs, form fields and paths of the HN8010Ts login protocol (see tests/fixtures/README.md); its submit handler is this project's own and is identified by the test registry entry's fingerprint (tests/registry.py). Every value is made up. -->
+<!DOCTYPE html>
+<html>
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+<title>Sign in</title>
+<script type="text/javascript" src="/resource/common/jquery.min.js"></script>
+<script type="text/javascript" src="/resource/common/util.js"></script>
+<script type="text/javascript">
+var ProductName = 'HN8010Ts';
+var CfgMode = 'COMMON5';
+var DBAA1 = '0';
+var FailStat = '0';
+var LoginTimes = '0';
+var ModeCheckTimes = '0';
+var errloginlockNum = '3';
+var LockLeftTime = '0';
+var Var_DefaultLang = 'english';
+var Var_LastLoginLang = 'english';
+var Language = Var_DefaultLang;
+
+if (Var_LastLoginLang != '') {
+  Language = Var_LastLoginLang;
+}
+
+function pickLanguage(paralanguage) {
+  // Changes the language only when a visitor clicks a language link.
+  if (paralanguage) {
+    Language = paralanguage;
+  }
+}
+
+function tick() {
+  // Counts the lock down once per second while the page shows it.
+  if (LockLeftTime > 0) {
+    LockLeftTime = LockLeftTime - 1;
+  }
+}
+
+function showError(message) {
+  document.getElementById('message').textContent = message;
+}
+
+function LoginSubmit(origin) {
+  var nameField = document.getElementById('txt_Username');
+  var secretField = document.getElementById('txt_Password');
+  if (nameField.value.length === 0 || secretField.value.length === 0) {
+    showError('Both fields are required.');
+    return false;
+  }
+  var answer = jQuery.ajax({ url: '/asp/GetRandCount.asp', type: 'POST', async: false }).responseText;
+  var request = new webSubmitForm();
+  request.addParameter('UserName', nameField.value);
+  request.addParameter('PassWord', base64encode(secretField.value));
+  request.addParameter('Language', Language);
+  request.addParameter('x.X_HW_Token', answer);
+  document.cookie = 'Cookie=body:Language:' + Language + ':id=-1;path=/';
+  request.setAction('/login.cgi');
+  request.submit();
+  return true;
+}
+
+function looksPlain(text) {
+  // A regular expression literal with quotes and a backtick, which the
+  // tokenizer must not take for strings.
+  var pattern = /^[`'"a-z]+$/;
+  return pattern.test(text);
+}
+</script>
+</head>
+<body onload="tick();">
+<form id="signin" action="#">
+  <label for="txt_Username">User</label>
+  <input type="text" id="txt_Username" name="txt_Username" maxlength="31" />
+  <label for="txt_Password">Password</label>
+  <input type="password" id="txt_Password" name="txt_Password" maxlength="127" autocomplete="off" />
+  <p id="message"></p>
+  <input type="button" id="loginbutton" value="Sign in" onclick="LoginSubmit(this.id);" />
+</form>
+</body>
+</html>

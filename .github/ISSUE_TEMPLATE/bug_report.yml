@@ -1,0 +1,55 @@
+name: Bug report
+description: Something does not work as described.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Please do not post passwords, serial numbers, MAC or public IP addresses.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happened?
+      description: What did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: ONT model
+      placeholder: HN8010Ts
+    validations:
+      required: true
+  - type: input
+    id: firmware
+    attributes:
+      label: Firmware version
+      placeholder: V5R020C10S120
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Integration version
+    validations:
+      required: true
+  - type: input
+    id: ha-version
+    attributes:
+      label: Home Assistant version
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics (optional)
+      description: |
+        Device page → ⋮ → Download diagnostics, then drag the file here if you want. It contains only readings, the login procedure, the transport mode, error categories and yes/no flags: no addresses, serial numbers, versions, certificate fingerprints or device text. Please look it over anyway.
+    validations:
+      required: false
+  - type: textarea
+    id: logs
+    attributes:
+      label: Debug log
+      description: Optional. Enable debug logging on the integration's page, reproduce the problem, disable it and paste only the lines of this integration (`custom_components.huawei_ont_monitor`). Read them before posting.
+      render: text

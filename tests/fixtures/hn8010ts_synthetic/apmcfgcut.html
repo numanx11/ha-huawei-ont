@@ -1,0 +1,19 @@
+<!-- SYNTHETIC FIXTURE: written by hand, not a copy of a device page. The EnableMode string variable and the PowerSaveEnable checkbox follow the reference device's apmcfgcut.asp (see tests/fixtures/README.md); the value is made up. -->
+<!DOCTYPE html>
+<html>
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+<script language="JavaScript" type="text/javascript">
+var EnableMode = '0';
+
+function showMode() {
+  document.getElementById('PowerSaveEnable').checked = (EnableMode == '1');
+}
+</script>
+</head>
+<body onload="showMode();">
+<form id="apmform">
+  <input type="checkbox" id="PowerSaveEnable" name="PowerSaveEnable" /> Power saving
+</form>
+</body>
+</html>

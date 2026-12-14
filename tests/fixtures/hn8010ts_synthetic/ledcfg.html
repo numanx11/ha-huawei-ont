@@ -1,0 +1,28 @@
+<!-- SYNTHETIC FIXTURE: written by hand, not a copy of a device page. The EnableLedSwitch string variable (declared at page level, and declared again for itself by the submit function from the radio buttons) and the LedSwitchEnable radio buttons follow the reference device's ledcfg.asp (see tests/fixtures/README.md); the value and the code are made up. -->
+<!DOCTYPE html>
+<html>
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+<script language="JavaScript" type="text/javascript">
+var EnableLedSwitch = '0';
+
+function showLed() {
+  var on = document.getElementById('LedSwitchOn');
+  on.checked = (EnableLedSwitch == '0');
+}
+
+function applyLed() {
+  var EnableLedSwitch = document.getElementById('LedSwitchOff').checked ? '1' : '0';
+  document.getElementById('LedSwitchValue').value = EnableLedSwitch;
+}
+</script>
+</head>
+<body onload="showLed();">
+<form id="ledform">
+  <input type="radio" id="LedSwitchOn" name="LedSwitchEnable" value="0" /> On
+  <input type="radio" id="LedSwitchOff" name="LedSwitchEnable" value="1" /> Off
+  <input type="hidden" id="LedSwitchValue" />
+  <input type="button" id="LedApply" value="Apply" onclick="applyLed();" />
+</form>
+</body>
+</html>
