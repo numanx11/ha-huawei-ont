@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import timedelta
 from pathlib import Path
+import time
 from typing import Any
 from unittest.mock import patch
 
@@ -24,6 +25,7 @@ from custom_components.huawei_ont_monitor.const import (
     CONF_MODEL,
     CONF_PRODUCT,
     DOMAIN,
+    HANDOFF_MAX_AGE,
     LEGACY_STORAGE_KEY,
     RESTART_TIMEOUT,
     STORAGE_KEY,
@@ -826,9 +828,11 @@ async def test_handoff(hass: HomeAssistant, ont_data: OntData) -> None:
     assert runtime.take(HOST) is None
     assert not runtime.handoff_pending()
 
+    # Stamp the handoff just past its maximum age relative to the real clock (a fresh CI runner's
+    # monotonic clock can be smaller than the age limit, so an absolute 0.0 is not "old" there).
     with patch(
         "custom_components.huawei_ont_monitor.runtime.time.monotonic",
-        return_value=0.0,
+        return_value=time.monotonic() - HANDOFF_MAX_AGE - 1,
     ):
         runtime.stash(HOST, enrollment)
     assert not runtime.handoff_pending()
