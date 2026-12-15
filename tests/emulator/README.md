@@ -61,6 +61,24 @@ Use `body=b""` for an empty reply. `bypass=<body>` answers 200 without processin
 
 ## Regressions from the live install
 
+## Round-13 results
+
+The restart scenarios follow the round-8 cross-review. The reference timeline is now on the wire: nothing for 40 seconds, then a probe of the restart's SID every 15 seconds (refused while the peer is down, two minutes by default), no login before three minutes. `test_wire_actions.py` adds or changes:
+
+- **Plain HTTP** (`owner`): seen down, then the SID gets the logged-out baseline, then the pause ends with `login_paused_restart` and no login. After the owner confirms, a poll reads the new LinkTime.
+- **Pinned** (`pinned_owner`): the same probes, then one settled session at three minutes whose LinkTime is shorter than the time since the reset. A reboot slower than three minutes is logged into only once the SID is seen ended.
+- **Session expiry with PON recovery**: a lost reset, an expired cookie and a new `link_since`, while the peer stays up. The SID gets the logged-out page without an outage: unverified, no login.
+- **Another device at the address**: the new `HN8010Ts.device_page` attribute serves another serial number for the still-valid SID. No token request and no logout follow; the entry halts with `wrong_device`, and the hold stays with its issue.
+- **Double cancellation while the reset is in flight**: `Fault(delay=1)` on the frozen test clock. No token or logout POST follows the reset, the pause starts at once and the check runs as usual.
+- **Home Assistant stalls past the deadline**: no timer runs. The next poll ends the pause and shows the issue without sending anything; after the owner confirms, the next poll logs in (the client no longer refuses with `restarting`).
+- **Library over the wire**: the pinned client goes waiting → down → ended → confirmed with one login. The unpinned client ends unverified without one.
+
+`RestartEvidence` in the adapter adds `verification_login` and `settled` to the restart check. The HA test clock is frozen, so a fault `delay` only elapses when the test advances the clock.
+
+**102 passed, 0 xfailed.**
+
+## Round-10 results
+
 The first live install (Home Assistant 2026.12.2, 2026-12-14) found two gaps
 that the synthetic peer had hidden, because it wrote the pages the way the
 parser expected rather than the way the device does:

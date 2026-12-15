@@ -22,11 +22,19 @@ LOGIN_PAGE_PATHS: Final = ("/", "/login.asp")
 # Session cookies longer than this are not taken for the device's.
 MAX_COOKIE_LENGTH: Final = 256
 
-# After a restart nothing is sent for this many seconds (the reference device
-# is down for about two minutes); then verify_restart() checks it.
-RESTART_QUIET: Final = 180.0
-
-# A restart is verified within this many seconds of being sent; after that
-# verify_restart() gives up (the attempt stays unsettled). The reference
-# device is down for about two minutes.
+# The restart's timeline (the reference device drops its Ethernet link about
+# 20 seconds after the restart form, and is registered on the PON again
+# within about two minutes):
+#
+# * nothing is sent for RESTART_PROBE_DELAY seconds;
+# * then the restart's own session is probed (one credential-free request)
+#   every RESTART_PROBE_INTERVAL seconds, to see the ONT down and then that
+#   session ended;
+# * the one verification login (only on a pinned endpoint) is not sent
+#   before RESTART_LOGIN_DELAY seconds, when the PON link is up again;
+# * after RESTART_VERIFY_TIMEOUT seconds the verification gives up (the
+#   attempt stays unsettled).
+RESTART_PROBE_DELAY: Final = 40.0
+RESTART_PROBE_INTERVAL: Final = 15.0
+RESTART_LOGIN_DELAY: Final = 180.0
 RESTART_VERIFY_TIMEOUT: Final = 600.0

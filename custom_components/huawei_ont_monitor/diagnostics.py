@@ -12,8 +12,10 @@ added here on purpose.
 The values added with the line page, the device's load and the switches are
 numbers, booleans and enum values too; the PON link time as seconds (not a
 date), and the last write action as its key and a fixed outcome. The
-verification of this entry's last restart is a fixed outcome and three
-flags (only the entry that sent the restart reports one).
+verification of this entry's last restart is a fixed outcome, the evidence
+flags, whether the verification login was sent, its logout's fixed outcome
+and whether the attempt was settled, each separately (only the entry that
+sent the restart reports one).
 
 Logout outcomes are reported for two scopes: ``enrollment`` is the login of
 the config flow that created (or last re-authenticated or reconfigured) the
@@ -158,6 +160,9 @@ def _restart_check(check: RestartCheck | None) -> dict[str, Any] | None:
         "pon_reregistered": (
             None if check.pon_reregistered is None else bool(check.pon_reregistered)
         ),
+        "verification_login": bool(check.verification_login),
+        "logout": None if check.logout is None else LogoutOutcome(check.logout).value,
+        "settled": bool(check.settled),
     }
 
 

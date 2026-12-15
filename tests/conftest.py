@@ -26,9 +26,12 @@ from custom_components.huawei_ont_monitor.huawei_ont import (
     LoginProfile,
     LogoutOutcome,
     OntData,
+    RestartCheck,
+    RestartOutcome,
     analyze_login_page,
     registry,
 )
+from custom_components.huawei_ont_monitor.huawei_ont.const import RESTART_PROBE_DELAY
 from custom_components.huawei_ont_monitor.huawei_ont.parsers import (
     parse_device_page,
     parse_lan_port,
@@ -143,6 +146,19 @@ def mock_client_class(ont_data: OntData) -> Generator[MagicMock]:
         client.last_logout_token_shape = "verified"
         client.restart_pending = False
         client.action_pending = False
+        client.last_result = None
+        # The library's first verification step: nothing sent, come back later.
+        client.verify_restart.return_value = RestartCheck(
+            outcome=RestartOutcome.WAITING, retry_after=RESTART_PROBE_DELAY
+        )
+
+        def _abandon() -> RestartCheck | None:
+            if not client.restart_pending:
+                return None
+            client.restart_pending = False
+            return RestartCheck(outcome=RestartOutcome.UNVERIFIED)
+
+        client.abandon_restart.side_effect = _abandon
         yield client_class
 
 

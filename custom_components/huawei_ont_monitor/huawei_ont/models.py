@@ -132,28 +132,37 @@ class ActionOutcome(StrEnum):
 
 
 class RestartOutcome(StrEnum):
-    """What one step of :meth:`HuaweiOntClient.verify_restart` established."""
+    """What one step of :meth:`HuaweiOntClient.verify_restart` established.
+
+    Only about the restart; whether the attempt's record was settled is
+    :attr:`RestartCheck.settled`.
+    """
 
     WAITING = "waiting"
-    """Nothing conclusive yet (the ONT does not answer, or answers something
-    else than the restart's session page or the logged-out page): try again
-    later. Nothing was settled; no login was sent."""
+    """Nothing conclusive yet: try again after :attr:`RestartCheck.retry_after`
+    seconds. Nothing was settled; no login was sent."""
 
     CONFIRMED = "confirmed"
-    """The ONT restarted: the old session gets exactly the logged-out page,
-    and the PON link came up after the restart was sent (or, when the link
-    time is not known, the ONT stopped answering after it and came back).
-    The verification login was logged out cleanly: the attempt is settled."""
+    """The ONT restarted. Every piece of evidence was seen on the device, in
+    this order, within the verification time: the restart's session served
+    the restart page right before the form left; then the ONT stopped
+    answering; then that session got exactly the logged-out page; then the
+    one verification login (only on a pinned endpoint) found the enrolled
+    serial number and a PON link time shorter than the time since the
+    restart was sent."""
 
     NOT_RESTARTED = "not_restarted"
-    """The ONT did not restart: the old session still got the device page
-    (it was then logged out), or the PON link has been up since before the
-    restart was sent. The attempt stays unsettled."""
+    """The ONT did not restart: the restart's session still got the device
+    page of the enrolled ONT (it was then logged out), or the verification
+    login found a PON link up since before the restart was sent."""
 
     UNVERIFIED = "unverified"
-    """No proof either way: the verification time ran out, or the old
-    session ended but neither the link time nor an outage shows a restart.
-    The attempt stays unsettled."""
+    """No proof either way, also when the evidence gathered without
+    credentials looks like a restart but the endpoint is not pinned (no
+    login is then sent: another device may answer at the address). The
+    verification time ran out, the session ended without the ONT having been
+    seen down, the link time is unknown or too close to the restart, or the
+    caller gave up (:meth:`HuaweiOntClient.abandon_restart`)."""
 
 
 class CredentialIssue(StrEnum):
@@ -258,20 +267,45 @@ class ActionResult:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class RestartCheck:
-    """The evidence one step of :meth:`HuaweiOntClient.verify_restart` gathered."""
+    """The evidence one step of :meth:`HuaweiOntClient.verify_restart` gathered.
+
+    The evidence (``seen_unreachable``, ``session_ended``,
+    ``pon_reregistered``), what the verification login did (``logout``) and
+    whether the attempt was settled (``settled``) are reported separately
+    from the outcome.
+    """
 
     outcome: RestartOutcome
     seen_unreachable: bool = False
-    """The ONT stopped answering after the restart was sent (some check found
-    no connection, or no answer)."""
+    """A probe of the restart's session after the form left found no
+    connection or no answer (before that session was seen ended)."""
 
     session_ended: bool = False
-    """The restart's session got exactly the logged-out page."""
+    """The restart's session then got exactly the logged-out page."""
 
     pon_reregistered: bool | None = None
-    """The PON link came up after the restart was sent (``None``: not known,
-    no verification reading, or not in ``O5``). A re-registration alone is not
-    proof of a restart: a fiber outage does it too."""
+    """The verification reading's PON link came up after the restart was
+    sent (``True``) or before it (``False``); ``None``: no verification
+    reading, no link time (or not in ``O5``), or a link time too close to
+    the restart to tell. A re-registration alone is no proof of a restart: a
+    fiber outage does it too."""
+
+    verification_login: bool = False
+    """The one verification login was sent."""
+
+    logout: LogoutOutcome | None = None
+    """What the logout of the session this step ended achieved: the
+    verification login's, or the restart's own session's when it was still
+    open (``None``: no session was ended)."""
+
+    settled: bool = False
+    """The login guard was told that the attempt left nothing open (only for
+    :attr:`RestartOutcome.CONFIRMED` with a confirmed logout); otherwise its
+    record stays."""
+
+    retry_after: float | None = None
+    """For :attr:`RestartOutcome.WAITING`: seconds until the next step can
+    send something."""
 
     data: OntData | None = None
     """The reading of the one verification login, if it was made."""

@@ -31,10 +31,13 @@ whole integration, not per address:
   restart is verified on the device (see ``HuaweiOntClient.verify_restart``).
   Meanwhile one **restart pause**, owned by that entry, keeps every request
   away from every ONT (polls, actions, config flows and their certificate
-  probe) except the owner's verification; it ends with the verification or
-  at its deadline, also across an entry reload. Any ending but a verified
-  restart leaves the hold, whose repair issue then shows. A restart of Home
-  Assistant meanwhile ends the pause the same way: the marked hold is
+  probe) except the owner's verification; it ends with the verification, at
+  its deadline (also when Home Assistant was too busy to notice it in time)
+  or when the owner confirms the restart's repair issue, also across an
+  entry reload. Every ending takes one path: the owner's verification stops
+  (its client sends nothing more for that restart), the repair issue shows
+  unless the restart was verified, and the entities update. A restart of
+  Home Assistant meanwhile ends the pause the same way: the marked hold is
   loaded and its repair issue shows at once.
 """
 
@@ -50,11 +53,12 @@ from pathlib import Path
 import re
 import secrets
 import time
-from typing import Any
+from typing import Any, Protocol
 
 import aiohttp
 from yarl import URL
 
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import (
     CONF_PASSWORD,
     CONF_URL,
@@ -469,6 +473,22 @@ class LoginHold:
         if not await self._async_write(marked, self.rejected):
             raise LoginHoldNotSavedError
 
+    async def async_record_rejection(
+        self, entry_id: str, username: str, password: str
+    ) -> None:
+        """Record the rejection of these credentials of ``entry_id``; the hold stays.
+
+        For a login covered by another attempt's hold (a restart's
+        verification). Raises :class:`LoginHoldNotClearedError` if the write
+        is not read back.
+        """
+        rejected = self.rejected | {Rejection.of(entry_id, username, password)}
+        if not await self._async_write(self.current, rejected):
+            raise LoginHoldNotClearedError(
+                translation_domain=DOMAIN, translation_key="hold_not_cleared"
+            )
+        self.rejected = rejected
+
     async def async_clear(self, hold_id: str) -> bool:
         """Clear the hold ``hold_id``; return ``False`` if it is not the current one.
 
@@ -596,7 +616,18 @@ class _Guard:
             raise LoginHoldNotSavedError
         await self._hold.async_mark_restart(self._pending.hold_id, self._entry_id)
 
-    async def rejected(self) -> None:
+    async def rejected(self, *, settle: bool = True) -> None:
+        if not settle:
+            # A restart's verification: its hold stays, the rejection counts.
+            if self._entry_id is None or self._credentials is None:
+                return
+            try:
+                await self._hold.async_record_rejection(
+                    self._entry_id, *self._credentials
+                )
+            except LoginHoldNotClearedError:
+                LOGGER.warning("The rejected login could not be recorded on disk")
+            return
         if self._pending is None:
             return
         try:
@@ -622,6 +653,13 @@ class _Guard:
         self._pending = None
 
 
+class RestartOwner(Protocol):
+    """The loaded entry that sent the restart (its coordinator)."""
+
+    def async_restart_finished(self, pause: RestartPause) -> None:
+        """The pause ended: stop verifying it (sends nothing)."""
+
+
 class HuaweiOntRuntime:
     """The lock, the login hold and the validated reading, for every ONT."""
 
@@ -638,10 +676,13 @@ class HuaweiOntRuntime:
 
     @property
     def restart(self) -> RestartPause | None:
-        """Return the running restart pause, if any (none after its deadline)."""
+        """Return the running restart pause, if any (none after its deadline).
+
+        Only a view: an overdue pause is ended (see :meth:`end_restart`) by
+        its timer or by the next :meth:`async_sync_issue`.
+        """
         pause = self._restart
         if pause is not None and time.monotonic() >= pause.deadline:
-            self.end_restart(pause)
             return None
         return pause
 
@@ -661,17 +702,11 @@ class HuaweiOntRuntime:
 
         @callback
         def _expired(_now: datetime) -> None:
-            # The owner did not conclude in time (unloaded, or stuck): the
-            # restart's hold stays, and its repair issue shows now.
+            # This pause's own deadline timer: it ends this pause (asyncio may
+            # run a timer a clock tick early, so no comparison here).
             self._restart_unsub = None
             if self._restart is pause:
-                self._restart = None
-                LOGGER.warning(
-                    "The restart of an ONT was not verified in time; logins stay "
-                    "paused until the repair issue is confirmed"
-                )
-                self.async_sync_issue()
-                self.async_update_entities()
+                self._async_overdue(pause)
 
         self._restart_unsub = async_call_later(
             self._hass,
@@ -682,14 +717,42 @@ class HuaweiOntRuntime:
 
     @callback
     def end_restart(self, pause: RestartPause | None) -> None:
-        """End ``pause`` (only that one; a newer restart keeps its own)."""
+        """End ``pause`` (only that one; a newer restart keeps its own).
+
+        The one path every ending takes (the owner's verification, the
+        deadline, the owner's confirmation): the owner's verification stops,
+        the repair issue follows the hold, the entities update.
+        """
         if pause is None or self._restart is not pause:
             return
         self._restart = None
         if self._restart_unsub is not None:
             self._restart_unsub()
             self._restart_unsub = None
+        entry = self._hass.config_entries.async_get_entry(pause.entry_id)
+        if entry is not None and entry.state is ConfigEntryState.LOADED:
+            owner: RestartOwner | None = getattr(entry, "runtime_data", None)
+            finished = getattr(owner, "async_restart_finished", None)
+            if callable(finished):
+                finished(pause)
+        self.async_sync_issue()
         self.async_update_entities()
+
+    @callback
+    def _async_expire(self) -> None:
+        """End the pause if its deadline passed (its timer may not have run yet)."""
+        pause = self._restart
+        if pause is not None and time.monotonic() >= pause.deadline:
+            self._async_overdue(pause)
+
+    @callback
+    def _async_overdue(self, pause: RestartPause) -> None:
+        """End ``pause`` at its deadline: the owner did not conclude in time."""
+        LOGGER.warning(
+            "The restart of an ONT was not verified in time; logins stay paused "
+            "until the repair issue is confirmed"
+        )
+        self.end_restart(pause)
 
     @callback
     def async_update_entities(self) -> None:
@@ -736,8 +799,10 @@ class HuaweiOntRuntime:
         """Show the repair issue of the current hold (only); return if one is active.
 
         The hold of a restart that is being verified blocks logins too, but
-        its issue only shows once the verification ended without proof.
+        its issue only shows once the verification ended without proof. An
+        overdue restart pause is ended here first.
         """
+        self._async_expire()
         hold = self.hold.current
         if (hold.hold_id if hold else None) != self._synced_hold:
             # Entities whose availability follows the hold (the restart
@@ -787,11 +852,17 @@ class HuaweiOntRuntime:
         here.
         """
         async with self.lock:
+            cleared = False
             try:
-                return await self.hold.async_clear(hold_id)
+                cleared = await self.hold.async_clear(hold_id)
             finally:
+                pause = self._restart
+                if cleared and pause is not None and pause.hold_id == hold_id:
+                    # The owner checked that restart: its verification ends.
+                    self.end_restart(pause)
                 self.async_sync_issue()
                 self.async_update_entities()
+            return cleared
 
 
 @singleton(DATA_RUNTIME, async_=True)
@@ -890,6 +961,8 @@ def create_client(
     for (a proven rejection of exactly them is then recorded for it).
     ``first_enrollment`` refuses a login page away from the captured
     first-run baseline (earlier failed logins, another lockout threshold).
+    Only an HTTPS address pinned to the owner-confirmed certificate counts as
+    a pinned endpoint (the verification login after a restart).
     """
     username, password = data[CONF_USERNAME], data[CONF_PASSWORD]
     return HuaweiOntClient(
@@ -903,4 +976,5 @@ def create_client(
         expected_product=expected_product,
         expected_model=expected_model,
         first_enrollment=first_enrollment,
+        endpoint_pinned=transport_mode(data) == TRANSPORT_HTTPS,
     )

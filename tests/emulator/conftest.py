@@ -94,3 +94,18 @@ async def owner(hass: HomeAssistant) -> AsyncIterator[adapter.Owner]:
     with owner.fast_transport():
         await owner.enroll()
         yield owner
+
+
+@pytest.fixture
+async def pinned_owner(hass: HomeAssistant) -> AsyncIterator[adapter.Owner]:
+    """An owner whose entry's client states a pinned endpoint (see the adapter)."""
+    owner = adapter.Owner(hass, ORIGIN, pinned=True)
+    with owner.fast_transport():
+        await owner.enroll()
+        yield owner
+
+
+@pytest.fixture
+async def pinned_client() -> AsyncIterator[adapter.Client]:
+    async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar()) as session:
+        yield adapter.Client(ORIGIN, session, pinned=True)

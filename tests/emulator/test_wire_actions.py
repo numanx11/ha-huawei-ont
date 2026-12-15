@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 
 from freezegun.api import FrozenDateTimeFactory
@@ -36,9 +37,11 @@ from .hn8010ts import (
 
 pytestmark = pytest.mark.usefixtures("wire")
 
-RESTART_PAUSE = timedelta(minutes=3)
+PROBE_DELAY = timedelta(seconds=adapter.RESTART_PROBE_DELAY)
+LOGIN_DELAY = timedelta(seconds=adapter.RESTART_LOGIN_DELAY)
 
-assert RESTART_PAUSE.total_seconds() == adapter.RESTART_QUIET
+assert timedelta(seconds=40) == PROBE_DELAY
+assert timedelta(minutes=3) == LOGIN_DELAY
 
 
 def posted(rows: list[Arrival], path: str) -> list[Arrival]:
@@ -218,15 +221,28 @@ def _advance(
     async_fire_time_changed(hass, dt_util.utcnow())
 
 
-async def test_restart_is_verified_on_the_device(
+async def _elapse(
     hass: HomeAssistant,
-    owner: adapter.Owner,
-    ont: HN8010Ts,
     device_clock: ManualClock,
     freezer: FrozenDateTimeFactory,
+    elapsed: timedelta,
+    step: timedelta = timedelta(seconds=5),
 ) -> None:
-    assert await owner.poll()
-    before_restart = owner.state(Platform.SENSOR, "pon_link_since")
+    """Let ``elapsed`` pass in small steps, running every step that falls due."""
+    while elapsed > timedelta(0):
+        tick = min(step, elapsed)
+        _advance(hass, device_clock, freezer, tick)
+        await hass.async_block_till_done()
+        elapsed -= tick
+
+
+def _probes(rows: list[Arrival]) -> set[tuple[str, str, bool]]:
+    """What was sent: (method, path, carries the restart's SID)."""
+    return {(row.method, row.path, row.last_issued_sid) for row in rows}
+
+
+async def _press_and_check_dispatch(owner: adapter.Owner, ont: HN8010Ts) -> int:
+    """Press Restart: one login, one reset form, no logout; return the log mark."""
     mark = len(ont.log)
     await owner.press_restart()
     rows = ont.log[mark:]
@@ -234,48 +250,103 @@ async def test_restart_is_verified_on_the_device(
     (reset,) = posted(rows, RESET)
     assert reset.fields == (FIELD,)
     assert read(rows, MANAGE) == 1
-    # Dropped unanswered: no logout, and no proof yet. The hold stays (it
-    # blocks every login) without a repair issue while the restart is checked.
     assert not posted(rows, LOGOUT)
     assert rows[-1] == reset
-    assert ont.cookie is None
     assert owner.is_held()
     assert owner.issues() == []
     assert owner.restart_pending()
     assert owner.last_action == ("restart", "restarting")
+    return len(ont.log)
+
+
+async def test_restart_is_checked_without_credentials(
+    hass: HomeAssistant,
+    owner: adapter.Owner,
+    ont: HN8010Ts,
+    device_clock: ManualClock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Plain HTTP: seen down, then the session ended; no login, the owner confirms."""
+    assert await owner.poll()
+    before_restart = owner.state(Platform.SENSOR, "pon_link_since")
+    paused = await _press_and_check_dispatch(owner, ont)
+    assert ont.cookie is None
     assert owner.state(Platform.SENSOR, "rx_power") == STATE_UNAVAILABLE
     assert owner.state(Platform.BUTTON, "restart") == STATE_UNAVAILABLE
 
     # While the ONT restarts, polls and actions send nothing at all (the
-    # entities are unavailable, so a service call does not even reach them).
-    paused = len(ont.log)
+    # entities are unavailable, so a service call does not even reach them),
+    # and neither does the check before its probe delay.
     assert not await owner.poll()
     await owner.switch("status_leds", False)
     with pytest.raises(adapter.ActionFailed) as raised:
         await owner.perform("status_leds", False)
     assert getattr(raised.value, "translation_key", None) == "restarting"
-    _advance(hass, device_clock, freezer, timedelta(seconds=150))
-    await hass.async_block_till_done()
+    await _elapse(hass, device_clock, freezer, PROBE_DELAY - timedelta(seconds=1))
     assert len(ont.log) == paused
 
-    # The ONT is back after two minutes; the restart is checked after three:
-    # the old session gets exactly the logged-out page, then one login reads
-    # a link time that started after the restart, and its logout settles.
-    _advance(hass, device_clock, freezer, timedelta(seconds=31))
-    await hass.async_block_till_done()
+    # Then only the restart's own session is probed: refused while the ONT
+    # is down (aiohttp retries an idempotent GET once on a dropped connection).
+    await _elapse(hass, device_clock, freezer, timedelta(seconds=2))
+    assert _probes(ont.log[paused:]) == {("GET", DEVICE, True)}
+    assert owner.restart_pending()
+
+    # The ONT is back after two minutes: the session got exactly the
+    # logged-out page. Over plain HTTP no credentials follow: the pause ends
+    # with the repair issue, the evidence in diagnostics.
+    await _elapse(hass, device_clock, freezer, timedelta(seconds=100))
     rows = ont.log[paused:]
-    probe = rows[0]
-    assert (probe.method, probe.path) == ("GET", DEVICE)
-    assert probe.has_cookie
-    assert probe.last_issued_sid
-    assert not probe.valid_sid
-    assert len(posted(rows, LOGIN)) == 1
-    assert_one_settled_session(rows[1:])
+    assert _probes(rows) == {("GET", DEVICE, True)}
+    assert not posted(rows, LOGIN)
+    assert not owner.restart_pending()
+    assert owner.is_held()
+    assert owner.issues() == ["login_paused_restart"]
+    assert owner.last_action == ("restart", "unconfirmed")
+    assert owner.restart_check == ("unverified", True, True, None, False, False)
+
+    # The owner checks the ONT and confirms: polling goes on, with the new
+    # PON link time.
+    await owner.acknowledge_hold()
+    mark = len(ont.log)
+    assert await owner.poll()
+    assert_one_settled_session(ont.log[mark:])
+    after_restart = owner.state(Platform.SENSOR, "pon_link_since")
+    assert after_restart not in (before_restart, STATE_UNAVAILABLE)
+
+
+async def test_restart_is_verified_on_a_pinned_address(
+    hass: HomeAssistant,
+    pinned_owner: adapter.Owner,
+    ont: HN8010Ts,
+    device_clock: ManualClock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Pinned: down, then ended, then one login after three minutes with a new LinkTime."""
+    owner = pinned_owner
+    assert await owner.poll()
+    before_restart = owner.state(Platform.SENSOR, "pon_link_since")
+    paused = await _press_and_check_dispatch(owner, ont)
+    await _elapse(hass, device_clock, freezer, PROBE_DELAY - timedelta(seconds=1))
+    assert len(ont.log) == paused
+    # Down, then ended: still no login before three minutes.
+    await _elapse(hass, device_clock, freezer, timedelta(seconds=135))
+    rows = ont.log[paused:]
+    assert _probes(rows) == {("GET", DEVICE, True)}
+    assert owner.restart_pending()
+    assert owner.is_held()
+    assert owner.issues() == []
+    ended = len(ont.log)
+    await _elapse(hass, device_clock, freezer, timedelta(seconds=10))
+    rows = ont.log[ended:]
+    # The probe is not repeated: one login, one settled session.
+    assert rows[0].path == "/"
+    assert not rows[0].has_cookie
+    assert_one_settled_session(rows)
     assert not owner.restart_pending()
     assert not owner.is_held()
     assert owner.issues() == []
     assert owner.last_action == ("restart", "confirmed")
-    assert owner.restart_check == ("confirmed", False, True, True)
+    assert owner.restart_check == ("confirmed", True, True, True, True, True)
     after_restart = owner.state(Platform.SENSOR, "pon_link_since")
     assert after_restart not in (before_restart, STATE_UNAVAILABLE)
     assert owner.state(Platform.SENSOR, "rx_power") not in (STATE_UNAVAILABLE, None)
@@ -287,29 +358,25 @@ async def test_restart_is_verified_on_the_device(
 
 async def test_slow_restart_is_seen_down_then_verified(
     hass: HomeAssistant,
-    owner: adapter.Owner,
+    pinned_owner: adapter.Owner,
     ont: HN8010Ts,
     device_clock: ManualClock,
     freezer: FrozenDateTimeFactory,
 ) -> None:
-    """Still down after three minutes: checked again until it is back."""
+    """Still down after three minutes: the login waits until the session ended."""
+    owner = pinned_owner
     ont.reboot_seconds = 200
-    await owner.press_restart()
-    paused = len(ont.log)
-    _advance(hass, device_clock, freezer, RESTART_PAUSE + timedelta(seconds=1))
-    await hass.async_block_till_done()
-    # Only the probe of the old session, refused (aiohttp retries an
-    # idempotent GET once on a dropped connection): nothing else, still paused.
-    probes = {(row.method, row.path) for row in ont.log[paused:]}
-    assert probes == {("GET", DEVICE)}
+    paused = await _press_and_check_dispatch(owner, ont)
+    await _elapse(hass, device_clock, freezer, timedelta(seconds=195))
+    # Only probes of the old session, refused: nothing else, still paused.
+    assert _probes(ont.log[paused:]) == {("GET", DEVICE, True)}
     assert owner.restart_pending()
     assert owner.is_held()
-    _advance(hass, device_clock, freezer, timedelta(seconds=31))
-    await hass.async_block_till_done()
+    await _elapse(hass, device_clock, freezer, timedelta(seconds=30))
     assert len(posted(ont.log[paused:], LOGIN)) == 1
     assert not owner.is_held()
     assert owner.last_action == ("restart", "confirmed")
-    assert owner.restart_check == ("confirmed", True, True, True)
+    assert owner.restart_check == ("confirmed", True, True, True, True, True)
 
 
 async def test_restart_lost_on_the_way_is_not_taken_for_one(
@@ -321,18 +388,19 @@ async def test_restart_lost_on_the_way_is_not_taken_for_one(
 ) -> None:
     """The connection drops, but the ONT never got the form and keeps running."""
     ont.inject(RESET, Fault(lost=True))
-    await owner.press_restart()
+    paused = await _press_and_check_dispatch(owner, ont)
     assert ont.cookie is not None
-    assert owner.restart_pending()
-    assert owner.is_held()
-    paused = len(ont.log)
-    _advance(hass, device_clock, freezer, RESTART_PAUSE + timedelta(seconds=1))
-    await hass.async_block_till_done()
+    # The old session still gets the device page: it may still go down, so
+    # it is kept (and probed) until three minutes have passed.
+    await _elapse(hass, device_clock, freezer, LOGIN_DELAY - timedelta(seconds=5))
     rows = ont.log[paused:]
-    # The old session still gets the device page: no restart. That session
-    # is logged out; no new login; the hold stays with its repair issue.
-    assert rows[0].path == DEVICE
-    assert rows[0].valid_sid
+    assert _probes(rows) == {("GET", DEVICE, True)}
+    assert all(row.valid_sid for row in rows)
+    assert owner.restart_pending()
+    await _elapse(hass, device_clock, freezer, timedelta(seconds=10))
+    rows = ont.log[paused:]
+    # Then no restart: that session is logged out; no new login; the hold
+    # stays with its repair issue.
     assert not posted(rows, LOGIN)
     assert len(posted(rows, LOGOUT)) == 1
     assert _cookie(ont) is None
@@ -340,15 +408,137 @@ async def test_restart_lost_on_the_way_is_not_taken_for_one(
     assert owner.is_held()
     assert owner.issues() == ["login_paused_restart"]
     assert owner.last_action == ("restart", "not_applied")
-    assert owner.restart_check == ("not_restarted", False, False, None)
+    assert owner.restart_check == ("not_restarted", False, False, None, False, False)
     # Nothing is sent until the owner confirms the issue; the form is never
     # sent again by itself.
     before = len(ont.log)
     assert not await owner.poll()
-    _advance(hass, device_clock, freezer, timedelta(minutes=30))
-    await hass.async_block_till_done()
+    await _elapse(
+        hass, device_clock, freezer, timedelta(minutes=30), timedelta(minutes=1)
+    )
     assert len(ont.log) == before
     assert not posted(ont.log, RESET)[1:]
+
+
+async def test_session_expiry_and_pon_recovery_are_not_a_restart(
+    hass: HomeAssistant,
+    pinned_owner: adapter.Owner,
+    ont: HN8010Ts,
+    device_clock: ManualClock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """The form is lost, the session expires, the fiber re-registers: not confirmed."""
+    owner = pinned_owner
+    ont.inject(RESET, Fault(lost=True))
+    paused = await _press_and_check_dispatch(owner, ont)
+    await _elapse(hass, device_clock, freezer, timedelta(seconds=30))
+    # The web session expires and the PON link comes up again, while the
+    # ONT itself never stops answering.
+    ont.cookie = None
+    ont.link_since = device_clock() - 1
+    await _elapse(hass, device_clock, freezer, timedelta(minutes=10))
+    rows = ont.log[paused:]
+    assert _probes(rows) == {("GET", DEVICE, True)}
+    assert not posted(rows, LOGIN)
+    assert not owner.restart_pending()
+    assert owner.is_held()
+    assert owner.issues() == ["login_paused_restart"]
+    assert owner.restart_check == ("unverified", False, True, None, False, False)
+
+
+async def test_open_session_of_another_device_is_not_logged_out(
+    hass: HomeAssistant,
+    owner: adapter.Owner,
+    ont: HN8010Ts,
+    device_clock: ManualClock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """The probe's device page must report the enrolled serial before a logout."""
+    ont.inject(RESET, Fault(lost=True))
+    paused = await _press_and_check_dispatch(owner, ont)
+    ont.device_page = device_page("48575443C0FFEE42")
+    await _elapse(hass, device_clock, freezer, PROBE_DELAY + timedelta(seconds=1))
+    rows = ont.log[paused:]
+    assert [(row.method, row.path) for row in rows] == [("GET", DEVICE)]
+    assert rows[0].valid_sid
+    assert not posted(rows, TOKEN)
+    assert not posted(rows, LOGOUT)
+    assert owner.halted == "wrong_device"
+    assert not owner.restart_pending()
+    assert owner.is_held()
+    assert "login_paused_restart" in owner.issues()
+    before = len(ont.log)
+    await _elapse(
+        hass, device_clock, freezer, timedelta(minutes=15), timedelta(minutes=1)
+    )
+    assert len(ont.log) == before
+
+
+async def test_restart_cancelled_twice_while_the_form_is_in_flight(
+    hass: HomeAssistant,
+    owner: adapter.Owner,
+    ont: HN8010Ts,
+    device_clock: ManualClock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """No ordinary logout during the form; the pause and its check still start."""
+    # The peer holds the form for a second (of the frozen test clock).
+    ont.inject(RESET, Fault(delay=1))
+    mark = len(ont.log)
+    task = hass.async_create_task(owner.perform("restart"))
+    for _ in range(1000):
+        await asyncio.sleep(0)
+        if posted(ont.log[mark:], RESET):
+            break
+    assert posted(ont.log[mark:], RESET)
+    task.cancel()
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert owner.restart_pending()
+    assert owner.last_action == ("restart", "restarting")
+    _advance(hass, device_clock, freezer, timedelta(seconds=1.5))
+    await hass.async_block_till_done()
+    rows = ont.log[mark:]
+    assert rows[-1].path == RESET
+    assert not posted(rows, TOKEN)
+    assert not posted(rows, LOGOUT)
+    assert owner.is_held()
+    assert owner.issues() == []
+    # The check runs as for any restart.
+    await _elapse(hass, device_clock, freezer, timedelta(seconds=150))
+    assert not posted(ont.log[mark:], LOGIN)[1:]
+    assert owner.restart_check == ("unverified", True, True, None, False, False)
+
+
+async def test_overdue_pause_lets_logins_resume_once_confirmed(
+    hass: HomeAssistant,
+    owner: adapter.Owner,
+    ont: HN8010Ts,
+    device_clock: ManualClock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Home Assistant stalls past the deadline: one ending, no entry stuck restarting."""
+    paused = await _press_and_check_dispatch(owner, ont)
+    # No timer runs while the deadline passes.
+    stall = timedelta(seconds=adapter.RESTART_VERIFY_TIMEOUT + 61)
+    device_clock.advance(stall.total_seconds())
+    freezer.tick(stall)
+    assert not await owner.poll()
+    assert len(ont.log) == paused
+    assert not owner.restart_pending()
+    assert owner.issues() == ["login_paused_restart"]
+    assert owner.last_action == ("restart", "unconfirmed")
+    assert owner.restart_check == ("unverified", False, False, None, False, False)
+    # The overdue check sends nothing.
+    async_fire_time_changed(hass, dt_util.utcnow())
+    await hass.async_block_till_done()
+    assert len(ont.log) == paused
+    # Once the owner confirms, logins resume (the client no longer refuses).
+    await owner.acknowledge_hold()
+    assert await owner.poll()
+    assert_one_settled_session(ont.log[paused:])
 
 
 async def test_restart_of_home_assistant_during_the_pause(
@@ -365,8 +555,7 @@ async def test_restart_of_home_assistant_during_the_pause(
     assert not owner.restart_pending()
     assert owner.issues() == ["login_paused_restart"]
     mark = len(ont.log)
-    _advance(hass, device_clock, freezer, RESTART_PAUSE + timedelta(seconds=1))
-    await hass.async_block_till_done()
+    await _elapse(hass, device_clock, freezer, LOGIN_DELAY + timedelta(seconds=1))
     assert not await owner.poll()
     assert len(ont.log) == mark
 
@@ -382,8 +571,7 @@ async def test_reload_during_the_pause_ends_it_without_proof(
     await owner.reload()
     assert owner.restart_pending()
     mark = len(ont.log)
-    _advance(hass, device_clock, freezer, RESTART_PAUSE + timedelta(seconds=1))
-    await hass.async_block_till_done()
+    await _elapse(hass, device_clock, freezer, PROBE_DELAY + timedelta(seconds=1))
     # The new client does not hold the restart's session: nothing is sent.
     assert len(ont.log) == mark
     assert not owner.restart_pending()
@@ -447,29 +635,59 @@ async def test_action_while_held_sends_nothing(
     assert len(ont.log) == mark
 
 
+def _tick(
+    device_clock: ManualClock, freezer: FrozenDateTimeFactory, seconds: float
+) -> None:
+    device_clock.advance(seconds)
+    freezer.tick(timedelta(seconds=seconds))
+
+
 async def test_library_restart_is_verified(
+    pinned_client: adapter.Client,
+    ont: HN8010Ts,
+    device_clock: ManualClock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    client = pinned_client
+    assert await client.perform("restart") == "restarting"
+    assert not posted(ont.log, LOGOUT)
+    assert len(posted(ont.log, RESET)) == 1
+    assert not client.logout_confirmed()
+    assert client.restart_pending()
+    # No login until verified, and nothing at all before the probe delay.
+    mark = len(ont.log)
+    with pytest.raises(adapter.ClientError):
+        await client.read()
+    waiting = ("waiting", False, False, None, False, False)
+    assert await client.verify_restart() == waiting
+    assert len(ont.log) == mark
+    _tick(device_clock, freezer, adapter.RESTART_PROBE_DELAY + 1)
+    assert await client.verify_restart() == ("waiting", True, False, None, False, False)
+    _tick(device_clock, freezer, 90)
+    assert await client.verify_restart() == ("waiting", True, True, None, False, False)
+    assert not posted(ont.log[mark:], LOGIN)
+    _tick(device_clock, freezer, 60)
+    assert await client.verify_restart() == ("confirmed", True, True, True, True, True)
+    assert len(posted(ont.log[mark:], LOGIN)) == 1
+    assert not client.restart_pending()
+    assert client.logout_confirmed()
+
+
+async def test_library_restart_without_a_pin_sends_no_credentials(
     client: adapter.Client,
     ont: HN8010Ts,
     device_clock: ManualClock,
     freezer: FrozenDateTimeFactory,
 ) -> None:
     assert await client.perform("restart") == "restarting"
-    assert not posted(ont.log, LOGOUT)
-    assert len(posted(ont.log, RESET)) == 1
-    assert not client.logout_confirmed()
-    assert client.restart_pending()
-    # No login until verified, and nothing at all during the quiet time.
     mark = len(ont.log)
-    with pytest.raises(adapter.ClientError):
-        await client.read()
-    assert await client.verify_restart() == ("waiting", False, False, None)
-    assert len(ont.log) == mark
-    device_clock.advance(RESTART_PAUSE.total_seconds() + 1)
-    freezer.tick(RESTART_PAUSE + timedelta(seconds=1))
-    assert await client.verify_restart() == ("confirmed", False, True, True)
-    assert len(posted(ont.log[mark:], LOGIN)) == 1
+    _tick(device_clock, freezer, adapter.RESTART_PROBE_DELAY + 1)
+    await client.verify_restart()
+    _tick(device_clock, freezer, 90)
+    evidence = ("unverified", True, True, None, False, False)
+    assert await client.verify_restart() == evidence
+    assert not posted(ont.log[mark:], LOGIN)
     assert not client.restart_pending()
-    assert client.logout_confirmed()
 
 
 @pytest.mark.parametrize(

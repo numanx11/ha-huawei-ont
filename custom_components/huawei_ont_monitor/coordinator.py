@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 import dataclasses
 from datetime import datetime
@@ -149,9 +148,10 @@ class HuaweiOntCoordinator(DataUpdateCoordinator[OntData]):
     lock: one login, the action, the logout. After the restart action the
     integration-wide restart pause starts, owned by this entry: only this
     coordinator then checks the restart on the device
-    (``HuaweiOntClient.verify_restart``), first after :data:`RESTART_PAUSE`,
-    then every :data:`RESTART_RETRY` until it is concluded. Only a verified
-    restart lets logins resume by themselves.
+    (``HuaweiOntClient.verify_restart``), one step at a time when the library
+    says (every :data:`RESTART_RETRY` otherwise), until it is concluded or
+    the pause ends some other way (:meth:`async_restart_finished`). Only a
+    verified restart lets logins resume by themselves.
     """
 
     config_entry: HuaweiOntConfigEntry
@@ -389,8 +389,9 @@ class HuaweiOntCoordinator(DataUpdateCoordinator[OntData]):
                         key, value, expected_serial=self.config_entry.unique_id or ""
                     )
                 )
-            except asyncio.CancelledError:
-                # The caller went away; a write that may have left counts.
+            except BaseException:
+                # The caller went away, or the call failed after the write
+                # may have left: what the write did counts.
                 self._async_written(key, None)
                 raise
             else:
@@ -403,23 +404,27 @@ class HuaweiOntCoordinator(DataUpdateCoordinator[OntData]):
 
     @callback
     def _async_written(self, key: str, result: ActionResult | None) -> None:
-        """Record what a write did (``None``: its caller was cancelled).
+        """Record what a write did (``None``: its call was cancelled or failed).
 
         The client resets its write state as the action's login starts,
         before it can be cancelled, and refuses any login while a restart
-        awaits verification: a pending restart or write is this call's. A
-        restart the ONT dropped unanswered starts the pause and its
-        verification (also when the caller went away meanwhile). A switch
-        whose new state is not established shows as unknown.
+        awaits verification: a pending restart, write or result is this
+        call's. A restart whose form may have left starts the pause and its
+        verification (also when the caller went away meanwhile, however
+        often). A switch shows what the call established (also when it was
+        cancelled during the logout), or unknown when its new state is not
+        established.
         """
         if self.client.restart_pending:
             self.last_action = (key, ActionOutcome.RESTARTING)
             self._async_restarting()
             return
         if result is None:
-            if not self.client.action_pending:
-                return
-            result = ActionResult(key=key, outcome=ActionOutcome.UNCONFIRMED)
+            result = self.client.last_result
+            if result is None or result.key != key:
+                if not self.client.action_pending:
+                    return
+                result = ActionResult(key=key, outcome=ActionOutcome.UNCONFIRMED)
         self.last_action = (key, result.outcome)
         action = self.model.action(key)
         if action is None or action.platform != "switch":
@@ -441,17 +446,21 @@ class HuaweiOntCoordinator(DataUpdateCoordinator[OntData]):
 
     @callback
     def _async_restarting(self) -> None:
-        """Start the restart pause, owned by this entry, and its verification."""
+        """Start the restart pause, owned by this entry, and its verification.
+
+        The first step runs at once: the library sends nothing before its own
+        probe delay and says when to come back.
+        """
         hold = self._runtime.hold.current
         pause = self._runtime.begin_restart(
             self.config_entry.entry_id, hold.hold_id if hold else None
         )
         LOGGER.info(
-            "The ONT is restarting; it is checked in %d seconds",
+            "The ONT is restarting; it is checked in about %d seconds",
             pause.until - time.monotonic(),
         )
         self._async_unavailable("restarting")
-        self._schedule_verify(pause.until - time.monotonic())
+        self._schedule_verify(0)
 
     @callback
     def _async_unavailable(self, key: str) -> None:
@@ -487,17 +496,45 @@ class HuaweiOntCoordinator(DataUpdateCoordinator[OntData]):
         except UpdateFailed as err:
             LOGGER.debug("The restart could not be verified: %s", err)
         if check is not None and check.outcome is RestartOutcome.WAITING:
-            self._schedule_verify(RESTART_RETRY.total_seconds())
+            if self._runtime.restart is pause:
+                retry = check.retry_after
+                self._schedule_verify(
+                    RESTART_RETRY.total_seconds() if retry is None else retry
+                )
             return
+        # Final (also if the pause lapsed meanwhile: what the client
+        # established is still recorded, and the pause still ends here).
         self._async_end_restart(
             pause, check or RestartCheck(outcome=RestartOutcome.UNVERIFIED)
         )
 
     @callback
+    def async_restart_finished(self, pause: RestartPause) -> None:
+        """The restart pause ended (any way): the verification stops at once.
+
+        Called by the runtime on every ending. If the client was still
+        verifying (the pause's deadline passed first, or the owner confirmed
+        the repair issue), it gives the restart up without sending anything,
+        and what it had seen is recorded as unverified.
+        """
+        self._cancel_verify()
+        check = self.client.abandon_restart()
+        if check is not None:
+            self._async_record_restart(check)
+
+    @callback
     def _async_end_restart(self, pause: RestartPause, check: RestartCheck) -> None:
         """Conclude the restart: the pause ends, the hold stays unless verified."""
+        self.client.abandon_restart()
         self._runtime.end_restart(pause)
+        # Also when the pause had already ended: the check may have settled
+        # the hold since.
         self._runtime.async_sync_issue()
+        self._async_record_restart(check)
+
+    @callback
+    def _async_record_restart(self, check: RestartCheck) -> None:
+        """Record what the restart's verification established, and show it."""
         self.last_restart_check = check
         outcome = {
             RestartOutcome.CONFIRMED: ActionOutcome.CONFIRMED,
@@ -509,9 +546,12 @@ class HuaweiOntCoordinator(DataUpdateCoordinator[OntData]):
             LOGGER.info("The ONT restarted")
         else:
             LOGGER.warning(
-                "The restart of the ONT was not verified (%s); logins stay paused "
-                "until the repair issue is confirmed",
-                check.outcome,
+                "The restart of the ONT was not verified (%s)", check.outcome
+            )
+        if self.login_hold_active():
+            LOGGER.warning(
+                "Logins stay paused after the restart until the repair issue is "
+                "confirmed"
             )
         data = check.data
         if data is None:

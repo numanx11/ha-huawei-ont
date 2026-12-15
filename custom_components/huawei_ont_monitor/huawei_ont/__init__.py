@@ -75,7 +75,7 @@ from .registry import (
 )
 from .tls import certificate_fingerprint, format_fingerprint, normalize_fingerprint
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "ActionOutcome",

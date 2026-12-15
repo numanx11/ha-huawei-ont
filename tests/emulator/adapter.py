@@ -36,14 +36,23 @@ from custom_components.huawei_ont_monitor.huawei_ont import (
     HuaweiOntLastAttemptError as LastAttempt,
     HuaweiOntParseError as ParseError,
     PonState,
+    RestartCheck,
     cli,
 )
-from custom_components.huawei_ont_monitor.huawei_ont.const import RESTART_QUIET
+from custom_components.huawei_ont_monitor.huawei_ont.const import (
+    RESTART_LOGIN_DELAY,
+    RESTART_PROBE_DELAY,
+    RESTART_PROBE_INTERVAL,
+    RESTART_VERIFY_TIMEOUT,
+)
 
 from .hn8010ts import PASSWORD, SERIAL, USER
 
 __all__ = [
-    "RESTART_QUIET",
+    "RESTART_LOGIN_DELAY",
+    "RESTART_PROBE_DELAY",
+    "RESTART_PROBE_INTERVAL",
+    "RESTART_VERIFY_TIMEOUT",
     "ActionFailed",
     "Client",
     "ClientError",
@@ -58,6 +67,31 @@ ActionFailed = HomeAssistantError
 fast_client = partial(
     HuaweiOntClient, request_interval=0, login_delay=0, request_timeout=2
 )
+
+
+def pinned_client(*args: object, **kwargs: object) -> HuaweiOntClient:
+    """A client whose caller states a pinned endpoint.
+
+    The peer speaks plain HTTP only: this stands in for an HTTPS address
+    pinned to the ONT's certificate (the transport is otherwise the same).
+    """
+    kwargs["endpoint_pinned"] = True
+    return fast_client(*args, **kwargs)  # type: ignore[arg-type]
+
+
+RestartEvidence = tuple[str, bool, bool, bool | None, bool, bool]
+"""Outcome, seen down, session ended, PON re-registered, login sent, settled."""
+
+
+def _evidence(check: RestartCheck) -> RestartEvidence:
+    return (
+        check.outcome.value,
+        check.seen_unreachable,
+        check.session_ended,
+        check.pon_reregistered,
+        check.verification_login,
+        check.settled,
+    )
 
 
 @dataclass(frozen=True)
@@ -76,10 +110,16 @@ class Client:
     """Translate the public data model once for all scenarios."""
 
     def __init__(
-        self, origin: str, session: aiohttp.ClientSession, password: str = PASSWORD
+        self,
+        origin: str,
+        session: aiohttp.ClientSession,
+        password: str = PASSWORD,
+        *,
+        pinned: bool = False,
     ) -> None:
         """Create a real client using the caller's HTTP session."""
-        self.api = fast_client(origin, USER, password, session=session)
+        factory = pinned_client if pinned else fast_client
+        self.api = factory(origin, USER, password, session=session)
 
     async def read(self) -> Reading:
         data = await self.api.fetch_data()
@@ -104,15 +144,9 @@ class Client:
             await self.api.perform(key, value, expected_serial=SERIAL)
         ).outcome.value
 
-    async def verify_restart(self) -> tuple[str, bool, bool, bool | None]:
-        """One verification step: outcome, seen down, session ended, PON re-registered."""
-        check = await self.api.verify_restart()
-        return (
-            check.outcome.value,
-            check.seen_unreachable,
-            check.session_ended,
-            check.pon_reregistered,
-        )
+    async def verify_restart(self) -> RestartEvidence:
+        """One verification step (see ``RestartEvidence``)."""
+        return _evidence(await self.api.verify_restart())
 
     def restart_pending(self) -> bool:
         return self.api.restart_pending
@@ -160,10 +194,17 @@ async def dump(origin: str, out: Path) -> int:
 class Owner:
     """Drive the normal configuration flow, entry lifecycle and coordinator."""
 
-    def __init__(self, hass: HomeAssistant, origin: str) -> None:
-        """Associate the owner actions with one HA instance."""
+    def __init__(
+        self, hass: HomeAssistant, origin: str, *, pinned: bool = False
+    ) -> None:
+        """Associate the owner actions with one HA instance.
+
+        ``pinned``: the entry's client states a pinned endpoint (see
+        ``pinned_client``), as an HTTPS entry with a fingerprint does.
+        """
         self.hass = hass
         self.origin = origin
+        self.pinned = pinned
         self.entry: ConfigEntry[HuaweiOntCoordinator] | None = None
 
     async def enroll(self) -> None:
@@ -260,17 +301,10 @@ class Owner:
         )
 
     @property
-    def restart_check(self) -> tuple[str, bool, bool, bool | None] | None:
+    def restart_check(self) -> RestartEvidence | None:
         assert self.entry is not None
         check = self.entry.runtime_data.last_restart_check
-        if check is None:
-            return None
-        return (
-            check.outcome.value,
-            check.seen_unreachable,
-            check.session_ended,
-            check.pon_reregistered,
-        )
+        return None if check is None else _evidence(check)
 
     async def poll(self) -> bool:
         assert self.entry is not None
@@ -341,9 +375,13 @@ class Owner:
         assert await entries.async_setup(self.entry.entry_id)
         await self.hass.async_block_till_done()
 
+    def _client(self, *args: object, **kwargs: object) -> HuaweiOntClient:
+        factory = pinned_client if self.pinned else fast_client
+        return factory(*args, **kwargs)  # type: ignore[arg-type]
+
     @contextmanager
     def fast_transport(self) -> Iterator[None]:
-        with patch.object(runtime, "HuaweiOntClient", fast_client):
+        with patch.object(runtime, "HuaweiOntClient", self._client):
             yield
 
 

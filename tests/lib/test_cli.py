@@ -727,12 +727,12 @@ async def test_inspect_https_pin_mismatch_reads_nothing(
 
 def test_inspect_command(capsys: pytest.CaptureFixture[str]) -> None:
     """The inspect command prints the canonical report, or the error."""
-    report = {"tool_version": "0.1.0", "login_page": {"product": "Jane's ONT"}}
+    report = {"tool_version": "0.2.0", "login_page": {"product": "Jane's ONT"}}
     with patch.object(cli, "_inspect_async", AsyncMock(return_value=report)):
         assert cli.main(["inspect"]) == 0
     assert json.loads(capsys.readouterr().out) == {
         "login_page": {"product": "other"},
-        "tool_version": "0.1.0",
+        "tool_version": "0.2.0",
     }
     error = HuaweiOntError("boom")
     with patch.object(cli, "_inspect_async", AsyncMock(side_effect=error)):

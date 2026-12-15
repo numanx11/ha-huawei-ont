@@ -33,7 +33,7 @@
       "login_unverified": "The ONT's login page belongs to a model (or variant) without a verified entry in this integration, so no password was sent. See \"Supported devices\" in the documentation.",
       "password_rejected": "The ONT proved the stored password wrong, so it is not sent again. Enter the current password.",
       "password_required": "The address or certificate settings changed: enter the password again, so it is only sent where you intend.",
-      "restarting": "An ONT was just restarted from Home Assistant; nothing is sent to any ONT until the restart is checked on the device (about three minutes). Nothing was sent; try again then.",
+      "restarting": "An ONT was just restarted from Home Assistant; nothing is sent to any ONT until the restart's check on the device ends (a few minutes, ten at most). Nothing was sent; try again then.",
       "session_lost": "The ONT ended the session while it was being read, usually because someone logged in to its web interface. Try again.",
       "unknown": "Unexpected error. Check the logs for details.",
       "unsupported": "The ONT answered, but its login page, its answer without a session or its login token does not match the verified entry (or its status pages could not be read), so no password was sent if one of those checks failed. Please open an issue with the output of `python -m huawei_ont inspect` (sends no password)."
@@ -233,7 +233,7 @@
       "message": "The ONT returned a page that could not be read: {error}"
     },
     "restarting": {
-      "message": "An ONT is restarting from Home Assistant; nothing is sent to any ONT until the restart is checked on the device (about three minutes after it was sent). Nothing was sent."
+      "message": "An ONT is restarting from Home Assistant; nothing is sent to any ONT until the restart's check on the device ends (a few minutes, ten at most). Nothing was sent."
     },
     "session_lost": {
       "message": "The ONT ended the web session while it was being read; trying again at the next update."
@@ -296,7 +296,8 @@
         "step": {
           "confirm": {
             "title": "Resume logins after checking the ONT at {host}",
-            "description": "Home Assistant sent the restart form to the ONT at {host} but could not establish that the ONT restarted. Either the ONT answered the form instead of restarting, or it dropped the form unanswered (as it does when it restarts) and the check on the device did not prove the restart: within ten minutes the old administrator session must get the ONT's \"not logged in\" page, and the PON link must have come up after the restart (or the ONT must have stopped answering and come back). The check may also have found that the ONT did not restart, or Home Assistant stopped or reloaded the entry before the check. An unanswered form alone proves nothing: the request may have been lost while the ONT kept running, with Home Assistant's session still open. The restart form is never sent again by itself.\n\nNo login is sent to any ONT until you confirm here; the pause has no time limit. Check the ONT: whether it restarted (the PON link time in its web interface), and that no session is left open (wait until its web interface accepts a new login; `python -m huawei_ont inspect` shows its failed-login counters without a password). Log in to the web interface yourself only if the counters leave a safe margin, then log out. Then confirm. Logins resume at the next update; press Restart again if the ONT did not restart."
+            "description": "Home Assistant sent the restart form to the ONT at {host} but did not establish on its own that the ONT restarted. It proves a restart only in this order, within ten minutes: the ONT stops answering after the form, then the old administrator session gets the ONT's \"not logged in\" page, then one login (only for an `https://` address pinned to the ONT's certificate) shows the enrolled serial number and a PON link that came up after the form was sent. Over plain `http://` Home Assistant sends no password after a restart (another device could answer at the address), so even a restart that went as expected ends here: the diagnostics then show that the ONT was seen down and the old session ended. This also shows when the ONT answered the form instead of restarting, when the old session still worked (the ONT did not restart), when the session ended without the ONT having been seen down (it may simply have expired), or when Home Assistant stopped, reloaded the entry or was too busy during the check. An unanswered form alone proves nothing. The restart form is never sent again by itself.\n\nNo login is sent to any ONT until you confirm here; the pause has no time limit. Check the ONT: whether it restarted (the PON link time in its web interface), and that no session is left open (wait until its web interface accepts a new login; `python -m huawei_ont inspect` shows its failed-login counters without a password). Log in to the web interface yourself only if the counters leave a safe margin, then log out. Then confirm. Logins resume at the next update; press Restart again if the ONT did not restart."
+
           }
         }
       }

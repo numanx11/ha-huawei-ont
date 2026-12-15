@@ -50,7 +50,7 @@
       'link_up': True,
       'speed_mbps': 10000,
     }),
-    'library_version': '0.1.0',
+    'library_version': '0.2.0',
     'line': dict({
       'link_seconds': 86400,
       'link_up_since_reported': True,

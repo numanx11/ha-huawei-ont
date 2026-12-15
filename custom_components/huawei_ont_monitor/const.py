@@ -6,7 +6,7 @@ from datetime import timedelta
 import logging
 from typing import Final
 
-from .huawei_ont.const import RESTART_QUIET, RESTART_VERIFY_TIMEOUT
+from .huawei_ont.const import RESTART_PROBE_DELAY, RESTART_VERIFY_TIMEOUT
 
 DOMAIN: Final = "huawei_ont_monitor"
 LOGGER = logging.getLogger(__package__)
@@ -63,14 +63,17 @@ SCAN_INTERVAL: Final = timedelta(minutes=5)
 LOCKOUT_MARGIN: Final = 15
 
 # After the restart action the ONT is down for about two minutes (the PON
-# re-registers). Nothing is sent to any ONT for this long (the library's own
-# quiet time); then the entry that sent the restart checks it on the device,
-# again every RESTART_RETRY while the ONT does not answer conclusively, until
-# the library's verification deadline. RESTART_TIMEOUT ends the pause in any
-# case (a little after that deadline); without a verified restart its login
-# hold stays, with a repair issue.
-RESTART_PAUSE: Final = timedelta(seconds=RESTART_QUIET)
-RESTART_RETRY: Final = timedelta(seconds=30)
+# re-registers). While the restart pause runs nothing is sent to any ONT but
+# the steps of the owner's verification, which follow the library's own
+# timeline: nothing for RESTART_PAUSE (the library's probe delay), then
+# credential-free probes of the restart's session, then at most one
+# verification login (only over pinned HTTPS), each step when the library
+# says (RESTART_RETRY when it does not), until the library's verification
+# deadline. RESTART_TIMEOUT ends the pause in any case (a little after that
+# deadline); without a verified restart its login hold stays, with a repair
+# issue.
+RESTART_PAUSE: Final = timedelta(seconds=RESTART_PROBE_DELAY)
+RESTART_RETRY: Final = timedelta(seconds=15)
 RESTART_TIMEOUT: Final = timedelta(seconds=RESTART_VERIFY_TIMEOUT + 60)
 
 # "PON link up since" is the line page's link time before the moment the page

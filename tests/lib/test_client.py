@@ -112,8 +112,9 @@ class RecordingGuard:
         if self.write_fail is not None:
             raise self.write_fail
 
-    async def rejected(self) -> None:
-        self.events.append(("rejected", self.ont.login_arrivals))
+    async def rejected(self, *, settle: bool = True) -> None:
+        name = "rejected" if settle else "rejected_kept"
+        self.events.append((name, self.ont.login_arrivals))
 
     async def settled(self) -> None:
         self.events.append(("settled", self.ont.login_arrivals))

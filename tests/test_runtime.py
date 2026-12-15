@@ -41,6 +41,7 @@ from custom_components.huawei_ont_monitor.runtime import (
     LoginHoldActiveError,
     LoginHoldNotClearedError,
     LoginHoldNotSavedError,
+    RestartPause,
     async_get_runtime,
     create_session,
     enrolled_entry,
@@ -63,6 +64,11 @@ HTTPS_DATA = {
 def _current(runtime: HuaweiOntRuntime) -> Hold | None:
     """Return the current hold (a call, so type checkers do not narrow it)."""
     return runtime.hold.current
+
+
+def _pause(runtime: HuaweiOntRuntime) -> RestartPause | None:
+    """Return the restart pause (a call, so type checkers do not narrow it)."""
+    return runtime.restart
 
 
 def test_host_key() -> None:
@@ -601,6 +607,69 @@ def _entry(hass: HomeAssistant, **data: Any) -> MockConfigEntry:
     entry = MockConfigEntry(domain=DOMAIN, data={**ENTRY_DATA, **data})
     entry.add_to_hass(hass)
     return entry
+
+
+async def test_overdue_pause_ends_at_the_next_sync(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """A stall past the deadline: the next sync ends the pause and shows the issue."""
+    runtime = await async_get_runtime(hass)
+    hold = await runtime.hold.async_begin(HOST)
+    runtime.hold.current = Hold(hold.hold_id, HOST, "entry1")
+    runtime.begin_restart("entry1", hold.hold_id)
+    issues = ir.async_get(hass)
+    assert runtime.async_sync_issue()
+    assert issues.async_get_issue(DOMAIN, issue_id(hold.hold_id)) is None
+    # The deadline passes while no timer runs.
+    freezer.tick(RESTART_TIMEOUT + timedelta(seconds=1))
+    assert runtime.restart is None
+    assert runtime.async_sync_issue()
+    assert issues.async_get_issue(DOMAIN, issue_id(hold.hold_id)) is not None
+    # The late timer finds nothing left to end.
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert runtime.restart is None
+
+
+async def test_confirming_the_restart_hold_ends_its_pause(hass: HomeAssistant) -> None:
+    """The owner checked the ONT: the verification stops, logins may resume."""
+    runtime = await async_get_runtime(hass)
+    hold = await runtime.hold.async_begin(HOST)
+    runtime.hold.current = Hold(hold.hold_id, HOST, "entry1")
+    runtime.begin_restart("entry1", hold.hold_id)
+    # A confirmation of another hold changes nothing.
+    assert not await runtime.async_acknowledge("0" * 16)
+    assert _pause(runtime) is not None
+    assert await runtime.async_acknowledge(hold.hold_id)
+    assert _pause(runtime) is None
+    assert not runtime.async_sync_issue()
+
+
+async def test_rejection_in_a_restart_verification_keeps_the_hold(
+    hass: HomeAssistant, hass_storage: dict[str, Any]
+) -> None:
+    """The restart's hold stays; the rejection is on disk for every later flow."""
+    assert RESTART is not None
+    entry = _entry(hass)
+    runtime = await async_get_runtime(hass)
+    guard = runtime.guard(HOST, entry.entry_id, (USERNAME, PASSWORD))
+    await guard.before_submit()
+    await guard.before_write(RESTART)
+    marked = _current(runtime)
+    assert marked is not None
+    await guard.rejected(settle=False)
+    assert _current(runtime) == marked
+    assert runtime.hold.is_rejected(entry.entry_id, entry.data)
+    stored = hass_storage[STORAGE_KEY]["data"]
+    assert stored["hold"]["restart"] == entry.entry_id
+    assert [item["entry"] for item in stored["rejected"]] == [entry.entry_id]
+    # Not written: the hold stays and so does the warning.
+    with patch(
+        "homeassistant.helpers.storage.Store._async_write_data",
+        side_effect=WriteError("disk full"),
+    ):
+        await guard.rejected(settle=False)
+    assert _current(runtime) == marked
 
 
 async def test_rejection_is_recorded_with_the_clear(

@@ -184,18 +184,23 @@ class HuaweiOntConfigFlow(ConfigFlow, domain=DOMAIN):
         """For HTTPS without a pin, show the presented fingerprint to confirm.
 
         Sends nothing while an ONT restarts (the probe is credential-free,
-        but the restart pause keeps every request away from every ONT).
+        but the restart pause keeps every request away from every ONT). The
+        probe holds the integration-wide lock, so it cannot overlap a restart
+        action either: the pause starts before that action releases the lock.
         """
         if not data[CONF_URL].startswith("https://") or data[CONF_FINGERPRINT]:
             return {}
-        if (await self._async_runtime()).restart is not None:
-            return {"base": "restarting"}
-        try:
-            presented = await certificate_fingerprint(
-                data[CONF_URL], ssl_context=ssl_util.get_default_no_verify_context()
-            )
-        except HuaweiOntConnectionError:
-            return {CONF_URL: "cannot_connect"}
+        runtime = await self._async_runtime()
+        async with runtime.lock:
+            if runtime.restart is not None:
+                return {"base": "restarting"}
+            try:
+                presented = await certificate_fingerprint(
+                    data[CONF_URL],
+                    ssl_context=ssl_util.get_default_no_verify_context(),
+                )
+            except HuaweiOntConnectionError:
+                return {CONF_URL: "cannot_connect"}
         self._placeholders["fingerprint"] = format_fingerprint(presented)
         return {CONF_FINGERPRINT: "certificate_unconfirmed"}
 

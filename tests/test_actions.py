@@ -46,8 +46,10 @@ from custom_components.huawei_ont_monitor.huawei_ont import (
     ActionResult,
     HuaweiOntActionUnavailableError,
     HuaweiOntAuthenticationError,
+    HuaweiOntConnectionError,
     HuaweiOntLoginOutcomeUnknownError,
     HuaweiOntWrongDeviceError,
+    LogoutOutcome,
     OntData,
     RestartCheck,
     RestartOutcome,
@@ -83,9 +85,12 @@ async def _switch(hass: HomeAssistant, entity_id: str, on: bool) -> None:
 
 
 async def _press(hass: HomeAssistant) -> None:
+    """Press Restart; its verification's first step (it sends nothing) runs too."""
     await hass.services.async_call(
         Platform.BUTTON, "press", {ATTR_ENTITY_ID: RESTART}, blocking=True
     )
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
 
 
 async def _poll(
@@ -117,7 +122,10 @@ def _dropped_restart(
 def _verified(
     hass: HomeAssistant, mock_client: MagicMock, *checks: RestartCheck
 ) -> None:
-    """Make each verification step return the next check (a final one settles)."""
+    """Make each further verification step return the next check.
+
+    A final one ends the client's restart; a settled one clears the hold.
+    """
     runtime = hass.data[DOMAIN]
     pending = list(checks)
 
@@ -125,7 +133,7 @@ def _verified(
         check = pending.pop(0)
         if check.outcome is not RestartOutcome.WAITING:
             mock_client.restart_pending = False
-        if check.outcome is RestartOutcome.CONFIRMED:
+        if check.settled:
             runtime.hold.current = None
         return check
 
@@ -292,23 +300,30 @@ async def test_restart_pauses_then_is_verified(
         await coordinator.async_perform("status_leds", False)
     assert raised.value.translation_key == "restarting"
     assert mock_client.perform.await_count == 1
-    mock_client.verify_restart.assert_not_awaited()
+    # The first step ran at once: the library sent nothing and said when.
+    assert mock_client.verify_restart.await_count == 1
 
-    # After the quiet time, one verification step: confirmed, with the
-    # verification login's reading (no extra poll).
+    # Then one more step: confirmed, with the verification login's reading
+    # (no extra poll).
     restarted = replace(ont_data, pon_link_since=dt_util.utcnow())
     _verified(
         hass,
         mock_client,
         RestartCheck(
             outcome=RestartOutcome.CONFIRMED,
+            seen_unreachable=True,
             session_ended=True,
             pon_reregistered=True,
+            verification_login=True,
+            logout=LogoutOutcome.CONFIRMED,
+            settled=True,
             data=restarted,
         ),
     )
-    await _poll(hass, freezer, RESTART_PAUSE + timedelta(seconds=1))
-    mock_client.verify_restart.assert_awaited_once()
+    await _poll(hass, freezer, RESTART_PAUSE - timedelta(seconds=1))
+    assert mock_client.verify_restart.await_count == 1
+    await _poll(hass, freezer, timedelta(seconds=2))
+    assert mock_client.verify_restart.await_count == 2
     mock_client.fetch_data.assert_not_awaited()
     assert not coordinator.restart_pending
     assert not coordinator.login_hold_active()
@@ -344,14 +359,15 @@ async def test_restart_without_proof_keeps_the_hold(
     waiting = RestartCheck(outcome=RestartOutcome.WAITING, seen_unreachable=True)
     _verified(hass, mock_client, waiting, waiting, RestartCheck(outcome=final))
     await _poll(hass, freezer, RESTART_PAUSE + timedelta(seconds=1))
-    assert mock_client.verify_restart.await_count == 1
+    assert mock_client.verify_restart.await_count == 2
     assert coordinator.restart_pending
     await _poll(hass, freezer, RESTART_RETRY + timedelta(seconds=1))
-    assert mock_client.verify_restart.await_count == 2
+    assert mock_client.verify_restart.await_count == 3
     with caplog.at_level(logging.WARNING):
         await _poll(hass, freezer, RESTART_RETRY + timedelta(seconds=1))
-    assert mock_client.verify_restart.await_count == 3
+    assert mock_client.verify_restart.await_count == 4
     assert "restart of the ONT was not verified" in caplog.text
+    assert "Logins stay paused" in caplog.text
     assert not coordinator.restart_pending
     assert coordinator.login_hold_active()
     issue = _restart_issue(hass)
@@ -363,7 +379,7 @@ async def test_restart_without_proof_keeps_the_hold(
     # No login, also at the next polls.
     await _poll(hass, freezer, SCAN_INTERVAL)
     mock_client.fetch_data.assert_not_awaited()
-    assert mock_client.verify_restart.await_count == 3
+    assert mock_client.verify_restart.await_count == 4
 
 
 @enabled
@@ -390,6 +406,10 @@ async def test_restart_check_never_overwrites_a_newer_action(
             outcome=RestartOutcome.CONFIRMED,
             seen_unreachable=True,
             session_ended=True,
+            pon_reregistered=True,
+            verification_login=True,
+            logout=LogoutOutcome.CONFIRMED,
+            settled=True,
             data=ont_data,
         ),
     )
@@ -400,7 +420,10 @@ async def test_restart_check_never_overwrites_a_newer_action(
         "outcome": "confirmed",
         "seen_unreachable": True,
         "session_ended": True,
-        "pon_reregistered": None,
+        "pon_reregistered": True,
+        "verification_login": True,
+        "logout": "confirmed",
+        "settled": True,
     }
     assert diagnostics["coordinator"]["restart_owner"] is False
 
@@ -437,7 +460,8 @@ async def test_restart_pause_ends_at_its_deadline_without_the_owner(
     runtime = hass.data[DOMAIN]
     await hass.config_entries.async_unload(init_integration.entry_id)
     await _poll(hass, freezer, RESTART_PAUSE + timedelta(seconds=1))
-    mock_client.verify_restart.assert_not_awaited()
+    # Only the first step (at once, nothing sent): none after the unload.
+    assert mock_client.verify_restart.await_count == 1
     assert runtime.restart is not None
     assert _restart_issue(hass) is None
     await _poll(hass, freezer, RESTART_TIMEOUT)
@@ -489,6 +513,128 @@ async def test_switch_cancelled_after_dispatch_shows_unknown(
     assert coordinator.last_action == ("status_leds", ActionOutcome.UNCONFIRMED)
 
 
+async def test_switch_failure_after_dispatch_shows_unknown(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+    mock_client: MagicMock,
+) -> None:
+    """An error after the form may have left (no result) still counts."""
+    coordinator = init_integration.runtime_data
+
+    async def _perform(*_: Any, **__: Any) -> ActionResult:
+        mock_client.action_pending = True
+        raise HuaweiOntConnectionError("lost")
+
+    mock_client.perform.side_effect = _perform
+    with pytest.raises(HomeAssistantError):
+        await coordinator.async_perform("status_leds", False)
+    assert state_of(hass, LEDS) == STATE_UNKNOWN
+    assert coordinator.last_action == ("status_leds", ActionOutcome.UNCONFIRMED)
+
+
+async def test_switch_cancelled_during_the_logout_shows_the_read_back(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+    mock_client: MagicMock,
+) -> None:
+    """The read-back established the state before the logout was cut short."""
+    coordinator = init_integration.runtime_data
+
+    async def _perform(*_: Any, **__: Any) -> ActionResult:
+        mock_client.last_result = ActionResult(
+            key="status_leds", outcome=ActionOutcome.CONFIRMED, state=False
+        )
+        raise asyncio.CancelledError
+
+    mock_client.perform.side_effect = _perform
+    with pytest.raises(asyncio.CancelledError):
+        await coordinator.async_perform("status_leds", False)
+    assert state_of(hass, LEDS) == STATE_OFF
+    assert coordinator.last_action == ("status_leds", ActionOutcome.CONFIRMED)
+
+
+@enabled
+async def test_overdue_pause_stops_the_owner_verification(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+    mock_client: MagicMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Home Assistant stalls past the deadline: one ending, and logins resume later."""
+    coordinator = init_integration.runtime_data
+    runtime = hass.data[DOMAIN]
+    _dropped_restart(hass, init_integration, mock_client)
+    await _press(hass)
+    assert mock_client.restart_pending
+    # The deadline passes while no timer runs.
+    freezer.tick(RESTART_TIMEOUT + timedelta(seconds=1))
+    await coordinator.async_refresh()
+    # The next sync ended it: the client gave the restart up (nothing sent)
+    # and the repair issue shows at once.
+    assert not mock_client.restart_pending
+    assert not coordinator.restart_pending
+    assert _restart_issue(hass) is not None
+    assert coordinator.last_action == ("restart", ActionOutcome.UNCONFIRMED)
+    assert coordinator.last_restart_check is not None
+    assert coordinator.last_restart_check.outcome is RestartOutcome.UNVERIFIED
+    mock_client.fetch_data.assert_not_awaited()
+    # The overdue verification step and the expiry timer do nothing more.
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert mock_client.verify_restart.await_count == 1
+    # Confirming the repair issue resumes logins.
+    assert await runtime.async_acknowledge(HOLD_ID)
+    await coordinator.async_refresh()
+    mock_client.fetch_data.assert_awaited_once()
+    assert coordinator.last_update_success
+
+
+@enabled
+async def test_confirmed_restart_without_a_clean_logout_keeps_the_pause(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+    mock_client: MagicMock,
+    ont_data: OntData,
+    freezer: FrozenDateTimeFactory,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The restart is proven, the record is not settled: both are reported."""
+    from custom_components.huawei_ont_monitor.diagnostics import (
+        async_get_config_entry_diagnostics,
+    )
+
+    coordinator = init_integration.runtime_data
+    _dropped_restart(hass, init_integration, mock_client)
+    await _press(hass)
+    _verified(
+        hass,
+        mock_client,
+        RestartCheck(
+            outcome=RestartOutcome.CONFIRMED,
+            seen_unreachable=True,
+            session_ended=True,
+            pon_reregistered=True,
+            verification_login=True,
+            logout=LogoutOutcome.UNCONFIRMED,
+            data=ont_data,
+        ),
+    )
+    with caplog.at_level(logging.INFO):
+        await _poll(hass, freezer, RESTART_PAUSE + timedelta(seconds=1))
+    assert "The ONT restarted" in caplog.text
+    assert "Logins stay paused" in caplog.text
+    assert coordinator.login_hold_active()
+    assert _restart_issue(hass) is not None
+    assert coordinator.last_action == ("restart", ActionOutcome.CONFIRMED)
+    diagnostics = await async_get_config_entry_diagnostics(hass, init_integration)
+    check = diagnostics["actions"]["last_restart_check"]
+    assert (check["outcome"], check["logout"], check["settled"]) == (
+        "confirmed",
+        "unconfirmed",
+        False,
+    )
+
+
 async def test_switch_cancelled_before_dispatch_changes_nothing(
     hass: HomeAssistant,
     init_integration: MockConfigEntry,
@@ -513,7 +659,7 @@ async def test_unload_cancels_the_verification(
     await _press(hass)
     await hass.config_entries.async_unload(init_integration.entry_id)
     await _poll(hass, freezer, RESTART_PAUSE + timedelta(seconds=1))
-    mock_client.verify_restart.assert_not_awaited()
+    assert mock_client.verify_restart.await_count == 1
     mock_client.fetch_data.assert_not_awaited()
 
 
@@ -713,7 +859,7 @@ async def test_reload_of_the_owner_during_the_pause(
     # The new client holds no restart (its session was the old client's).
     mock_client.verify_restart.side_effect = HuaweiOntActionUnavailableError("x")
     await _poll(hass, freezer, RESTART_PAUSE + timedelta(seconds=1))
-    mock_client.verify_restart.assert_awaited_once()
+    assert mock_client.verify_restart.await_count == 2
     assert not coordinator.restart_pending
     assert _restart_issue(hass) is not None
     mock_client.fetch_data.assert_not_awaited()
@@ -750,14 +896,18 @@ async def test_other_entry_does_not_take_over_the_restart(
         mock_client,
         RestartCheck(
             outcome=RestartOutcome.CONFIRMED,
+            seen_unreachable=True,
             session_ended=True,
             pon_reregistered=True,
+            verification_login=True,
+            logout=LogoutOutcome.CONFIRMED,
+            settled=True,
             data=ont_data,
         ),
     )
     await _poll(hass, freezer, RESTART_PAUSE + timedelta(seconds=1))
-    # One verification (the owner's) and no extra login for the other entry.
-    mock_client.verify_restart.assert_awaited_once()
+    # The owner's two steps and no extra login for the other entry.
+    assert mock_client.verify_restart.await_count == 2
     mock_client.fetch_data.assert_not_awaited()
     assert init_integration.runtime_data.last_action == (
         "restart",

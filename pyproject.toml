@@ -9,7 +9,7 @@ build-backend = "setuptools.build_meta"
 # without Home Assistant. It is not published on PyPI.
 [project]
 name = "huawei-ont"
-version = "0.1.0"
+version = "0.2.0"
 description = "Async client for the local web interface of Huawei GPON / XGS-PON ONTs (optical monitoring)"
 readme = "custom_components/huawei_ont_monitor/huawei_ont/README.md"
 license = "MIT"

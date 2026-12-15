@@ -529,8 +529,8 @@ class _Recorder:
         # The tool only reads: it never posts a write.
         raise HuaweiOntActionUnavailableError("The tool does not write")
 
-    async def rejected(self) -> None:
-        self.finished = True
+    async def rejected(self, *, settle: bool = True) -> None:
+        self.finished = self.finished or settle
 
     async def settled(self) -> None:
         self.finished = True

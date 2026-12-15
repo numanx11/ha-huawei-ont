@@ -13,6 +13,7 @@ import pytest
 from custom_components.huawei_ont_monitor.huawei_ont import (
     ActionOutcome,
     HuaweiOntActionUnavailableError,
+    HuaweiOntAuthenticationError,
     HuaweiOntClient,
     HuaweiOntLoginBlockedError,
     HuaweiOntRestartPendingError,
@@ -21,6 +22,12 @@ from custom_components.huawei_ont_monitor.huawei_ont import (
     LogoutOutcome,
     PonState,
     RestartOutcome,
+)
+from custom_components.huawei_ont_monitor.huawei_ont.const import (
+    MAX_RESPONSE_BYTES,
+    RESTART_LOGIN_DELAY,
+    RESTART_PROBE_DELAY,
+    RESTART_PROBE_INTERVAL,
 )
 
 from .conftest import ClientFactory
@@ -194,6 +201,14 @@ async def test_unsent_write_is_not_pending(
 # -- Restart --------------------------------------------------------------------
 
 
+@pytest.fixture
+async def pinned(make_client: ClientFactory, guard: RecordingGuard) -> HuaweiOntClient:
+    """A client whose caller pinned the ONT's certificate (the HTTP fake stands in)."""
+    return await make_client(
+        login_guard=guard, expected_model="hn8010ts_common5", endpoint_pinned=True
+    )
+
+
 async def test_restart_dropped_unanswered_stays_unsettled(
     guarded: HuaweiOntClient, ont: FakeOnt, guard: RecordingGuard
 ) -> None:
@@ -223,9 +238,11 @@ async def test_restart_dropped_unanswered_stays_unsettled(
         with pytest.raises(HuaweiOntRestartPendingError):
             await call
     assert len(ont.requests) == sent
-    # Nor during the quiet time.
+    # Nor before the probe delay; the step says when to come back.
     check = await guarded.verify_restart()
     assert check.outcome is RestartOutcome.WAITING
+    assert check.retry_after is not None
+    assert 39 < check.retry_after <= RESTART_PROBE_DELAY
     assert len(ont.requests) == sent
     assert guarded.restart_pending
 
@@ -239,128 +256,231 @@ def _age_restart(client: HuaweiOntClient, seconds: float) -> None:
     """Pretend the restart was sent ``seconds`` ago (no waiting in tests)."""
     pending = client._pending_restart
     assert pending is not None
-    pending.sent_at -= seconds
-    pending.quiet_until -= seconds
-    pending.deadline -= seconds
+    _shift(pending, seconds)
+
+
+def _shift(pending: Any, seconds: float) -> None:
+    """Move every moment of the restart's timeline ``seconds`` into the past."""
+    for name in ("sent_at", "probe_from", "login_from", "quiet_until", "deadline"):
+        if hasattr(pending, name):
+            setattr(pending, name, getattr(pending, name) - seconds)
 
 
 def _link_time(ont: FakeOnt, seconds: int) -> None:
     ont.pages[LINE] = set_var(ont.pages[LINE], "LinkTime", str(seconds))
 
 
+def _abort(request: web.Request) -> web.Response:
+    transport = request.transport
+    assert transport is not None
+    transport.abort()
+    return web.Response()
+
+
+class _Down:
+    """The device page (any session) gets no answer while ``down`` is set."""
+
+    def __init__(self, ont: FakeOnt) -> None:
+        self.down = False
+        ont.hooks[DEVICE] = self
+
+    def __call__(self, request: web.Request) -> web.Response | None:
+        return _abort(request) if self.down else None
+
+
+async def _seen_down_then_ended(client: HuaweiOntClient, ont: FakeOnt) -> None:
+    """The probes of a real restart: down after the form, then the session ended."""
+    outage = _Down(ont)
+    _age_restart(client, 45)
+    outage.down = True
+    check = await client.verify_restart()
+    assert check.outcome is RestartOutcome.WAITING
+    assert check.seen_unreachable
+    assert check.retry_after == RESTART_PROBE_INTERVAL
+    outage.down = False
+
+
+def _lost_restart(ont: FakeOnt) -> None:
+    """The form never arrives (the connection drops); the ONT keeps running."""
+    ont.hooks[SET_RESET] = _abort
+
+
 async def test_restart_confirmed_on_the_device(
-    guarded: HuaweiOntClient, ont: FakeOnt, guard: RecordingGuard
+    pinned: HuaweiOntClient, ont: FakeOnt, guard: RecordingGuard
 ) -> None:
-    """The old session gets the logged-out page, the PON came up after the restart."""
-    await guarded.perform("restart", expected_serial=SERIAL)
-    _age_restart(guarded, 300)
-    _link_time(ont, 60)
+    """Down after the form, then the session ended, then a PON link newer than the form."""
+    await pinned.perform("restart", expected_serial=SERIAL)
+    await _seen_down_then_ended(pinned, ont)
     mark = len(ont.requests)
-    check = await guarded.verify_restart()
+    check = await pinned.verify_restart()
+    # Ended after the outage; the login waits until the PON is up again.
+    assert check.outcome is RestartOutcome.WAITING
+    assert check.session_ended
+    assert check.retry_after is not None
+    assert 120 < check.retry_after <= RESTART_LOGIN_DELAY - 45
+    assert [path for _, path in ont.requests[mark:]] == [DEVICE]
+    assert ont.request_cookies[mark][1].startswith("Cookie=sid=")
+    assert ont.login_arrivals == 1
+    _age_restart(pinned, 150)
+    _link_time(ont, 120)
+    mark = len(ont.requests)
+    check = await pinned.verify_restart()
     assert check.outcome is RestartOutcome.CONFIRMED
+    assert check.seen_unreachable
     assert check.session_ended
     assert check.pon_reregistered is True
-    assert not check.seen_unreachable
+    assert check.verification_login
+    assert check.logout is LogoutOutcome.CONFIRMED
+    assert check.settled
     assert check.data is not None
     assert check.data.device.serial_number == SERIAL
-    # The probe with the old session, then one verification login (no new
-    # record: the restart's covers it), settled by its confirmed logout.
-    paths = [path for _, path in ont.requests[mark:]]
-    assert paths[0] == DEVICE
-    assert ont.request_cookies[mark][1].startswith("Cookie=sid=")
+    # No second probe: one verification login (no new record: the
+    # restart's covers it), settled by its confirmed logout.
+    assert ont.requests[mark][1] == "/"
     assert ont.login_arrivals == 2
     assert guard.events == [("before", 0), ("settled", 2)]
-    assert guarded.last_logout is LogoutOutcome.CONFIRMED
-    assert not guarded.restart_pending
+    assert pinned.last_logout is LogoutOutcome.CONFIRMED
+    assert not pinned.restart_pending
     with pytest.raises(HuaweiOntActionUnavailableError):
-        await guarded.verify_restart()
+        await pinned.verify_restart()
 
 
-async def test_restart_registration_just_before_is_not_credited(
+async def test_unpinned_restart_sends_no_credentials(
     guarded: HuaweiOntClient, ont: FakeOnt, guard: RecordingGuard
 ) -> None:
-    """No tolerance: a link up since before the restart is not a restart."""
+    """Over an unpinned address another device could answer: the owner decides."""
     await guarded.perform("restart", expected_serial=SERIAL)
-    _age_restart(guarded, 300)
-    _link_time(ont, 301)
+    await _seen_down_then_ended(guarded, ont)
+    _link_time(ont, 30)
     check = await guarded.verify_restart()
-    assert check.outcome is RestartOutcome.NOT_RESTARTED
+    assert check.outcome is RestartOutcome.UNVERIFIED
+    assert check.seen_unreachable
     assert check.session_ended
-    assert check.pon_reregistered is False
-    assert guarded.last_logout is LogoutOutcome.CONFIRMED
+    assert not check.verification_login
+    assert not check.settled
+    assert check.data is None
+    assert ont.login_arrivals == 1
     assert guard.events == [("before", 0)]
     assert not guarded.restart_pending
 
 
+async def test_session_expiry_and_pon_recovery_are_not_a_restart(
+    pinned: HuaweiOntClient, ont: FakeOnt, guard: RecordingGuard
+) -> None:
+    """The form is lost, the session expires, the fiber re-registers: no restart."""
+    _lost_restart(ont)
+    result = await pinned.perform("restart", expected_serial=SERIAL)
+    assert result.outcome is ActionOutcome.RESTARTING
+    assert ont.restarts == 0
+    ont.session_id = None
+    _link_time(ont, 60)
+    _age_restart(pinned, 300)
+    check = await pinned.verify_restart()
+    # The ONT was never seen down: no order to rely on, and no login.
+    assert check.outcome is RestartOutcome.UNVERIFIED
+    assert check.session_ended
+    assert not check.seen_unreachable
+    assert not check.verification_login
+    assert ont.login_arrivals == 1
+    assert guard.events == [("before", 0)]
+
+
+@pytest.mark.parametrize(
+    ("link_time", "outcome", "reregistered"),
+    [
+        (419, RestartOutcome.CONFIRMED, True),
+        (420, RestartOutcome.UNVERIFIED, None),
+        (421, RestartOutcome.NOT_RESTARTED, False),
+    ],
+)
+async def test_restart_link_time_against_the_dispatch(
+    pinned: HuaweiOntClient,
+    ont: FakeOnt,
+    guard: RecordingGuard,
+    link_time: int,
+    outcome: RestartOutcome,
+    reregistered: bool | None,
+) -> None:
+    """Shorter than the time since the form: after; longer: before; else unknown."""
+    await pinned.perform("restart", expected_serial=SERIAL)
+    await _seen_down_then_ended(pinned, ont)
+    await pinned.verify_restart()
+    _age_restart(pinned, 375)
+    _link_time(ont, link_time)
+    check = await pinned.verify_restart()
+    assert check.outcome is outcome
+    assert check.pon_reregistered is reregistered
+    assert check.settled is (outcome is RestartOutcome.CONFIRMED)
+    assert pinned.last_logout is LogoutOutcome.CONFIRMED
+    settled = [("settled", 2)] if outcome is RestartOutcome.CONFIRMED else []
+    assert guard.events == [("before", 0), *settled]
+    assert not pinned.restart_pending
+
+
 async def test_restart_whose_session_stays_open_did_not_happen(
-    guarded: HuaweiOntClient, ont: FakeOnt, guard: RecordingGuard
+    pinned: HuaweiOntClient, ont: FakeOnt, guard: RecordingGuard
 ) -> None:
     """The connection dropped, but the ONT kept running (and the session)."""
-
-    def _drop(request: web.Request) -> web.Response:
-        transport = request.transport
-        assert transport is not None
-        transport.abort()
-        return web.Response()
-
-    ont.hooks[SET_RESET] = _drop
-    result = await guarded.perform("restart", expected_serial=SERIAL)
+    _lost_restart(ont)
+    result = await pinned.perform("restart", expected_serial=SERIAL)
     assert result.outcome is ActionOutcome.RESTARTING
     assert ont.session_id is not None
-    _age_restart(guarded, 300)
-    check = await guarded.verify_restart()
+    _age_restart(pinned, 45)
+    check = await pinned.verify_restart()
+    # Still up: it may yet go down, so that session is kept for now.
+    assert check.outcome is RestartOutcome.WAITING
+    assert _session_id(ont) is not None
+    assert LOGOUT not in [path for _, path in ont.requests]
+    _age_restart(pinned, 150)
+    check = await pinned.verify_restart()
     assert check.outcome is RestartOutcome.NOT_RESTARTED
     assert not check.session_ended
+    assert check.logout is LogoutOutcome.CONFIRMED
     assert check.data is None
     # That session is logged out (one login in all), the record stays.
     assert ont.login_arrivals == 1
     assert _session_id(ont) is None
-    assert guarded.last_logout is LogoutOutcome.CONFIRMED
+    assert pinned.last_logout is LogoutOutcome.CONFIRMED
     assert guard.events == [("before", 0)]
 
 
-async def test_restart_seen_down_then_back_without_link_time(
-    guarded: HuaweiOntClient, ont: FakeOnt, guard: RecordingGuard
+async def test_open_session_of_another_device_is_not_logged_out(
+    pinned: HuaweiOntClient, ont: FakeOnt, guard: RecordingGuard
 ) -> None:
-    """No link time: the outage after the restart and the ended session prove it."""
-    await guarded.perform("restart", expected_serial=SERIAL)
-    _age_restart(guarded, 300)
-    down = True
-
-    def _maybe_down(request: web.Request) -> web.Response | None:
-        if not down:
-            return None
-        transport = request.transport
-        assert transport is not None
-        transport.abort()
-        return web.Response()
-
-    ont.hooks[DEVICE] = _maybe_down
-    check = await guarded.verify_restart()
-    assert check.outcome is RestartOutcome.WAITING
-    assert check.seen_unreachable
-    assert ont.login_arrivals == 1
-    down = False
-    del ont.pages[LINE]
-    check = await guarded.verify_restart()
-    assert check.outcome is RestartOutcome.CONFIRMED
-    assert check.seen_unreachable
-    assert check.pon_reregistered is None
-    assert guard.events == [("before", 0), ("settled", 2)]
+    """The serial number the probe shows is checked before anything else is sent."""
+    _lost_restart(ont)
+    await pinned.perform("restart", expected_serial=SERIAL)
+    ont.pages[DEVICE] = ont.pages[DEVICE].replace(SERIAL, "48575443C0FFEE42")
+    _age_restart(pinned, 200)
+    mark = len(ont.requests)
+    with pytest.raises(HuaweiOntWrongDeviceError) as raised:
+        await pinned.verify_restart()
+    assert raised.value.reported
+    assert [path for _, path in ont.requests[mark:]] == [DEVICE]
+    assert _session_id(ont) is not None
+    assert guard.events == [("before", 0)]
+    assert not pinned.restart_pending
 
 
-async def test_restart_without_any_evidence_is_unverified(
-    guarded: HuaweiOntClient, ont: FakeOnt, guard: RecordingGuard
+async def test_restart_without_link_time_is_unverified(
+    pinned: HuaweiOntClient, ont: FakeOnt, guard: RecordingGuard
 ) -> None:
-    await guarded.perform("restart", expected_serial=SERIAL)
-    _age_restart(guarded, 300)
+    """Seen down and back, but no link time: not inferred, the owner decides."""
+    await pinned.perform("restart", expected_serial=SERIAL)
+    await _seen_down_then_ended(pinned, ont)
+    await pinned.verify_restart()
+    _age_restart(pinned, 150)
     del ont.pages[LINE]
-    check = await guarded.verify_restart()
+    check = await pinned.verify_restart()
     assert check.outcome is RestartOutcome.UNVERIFIED
+    assert check.seen_unreachable
     assert check.session_ended
     assert check.pon_reregistered is None
+    assert check.verification_login
+    assert check.logout is LogoutOutcome.CONFIRMED
+    assert not check.settled
     assert guard.events == [("before", 0)]
-    assert not guarded.restart_pending
+    assert not pinned.restart_pending
 
 
 async def test_restart_verification_times_out(
@@ -378,48 +498,180 @@ async def test_restart_verification_times_out(
     assert not client.restart_pending
 
 
-async def test_restart_verified_on_another_device_settles_nothing(
-    guarded: HuaweiOntClient, ont: FakeOnt, guard: RecordingGuard
+async def test_deadline_is_checked_before_the_login(
+    pinned: HuaweiOntClient, ont: FakeOnt, guard: RecordingGuard
 ) -> None:
-    await guarded.perform("restart", expected_serial=SERIAL)
-    _age_restart(guarded, 300)
+    await pinned.perform("restart", expected_serial=SERIAL)
+    await _seen_down_then_ended(pinned, ont)
+    await pinned.verify_restart()
+    _age_restart(pinned, 600)
+    sent = len(ont.requests)
+    check = await pinned.verify_restart()
+    assert check.outcome is RestartOutcome.UNVERIFIED
+    assert check.session_ended
+    assert len(ont.requests) == sent
+    assert guard.events == [("before", 0)]
+
+
+async def test_evidence_read_after_the_deadline_is_not_credited(
+    pinned: HuaweiOntClient, ont: FakeOnt, guard: RecordingGuard
+) -> None:
+    """A login that starts in time but reads the link after the deadline confirms nothing."""
+    await pinned.perform("restart", expected_serial=SERIAL)
+    await _seen_down_then_ended(pinned, ont)
+    await pinned.verify_restart()
+    _age_restart(pinned, 150)
+    pending = pinned._pending_restart
+    _link_time(ont, 60)
+
+    def _late(_: web.Request) -> None:
+        _shift(pending, 1000)
+
+    ont.hooks[LINE] = _late
+    check = await pinned.verify_restart()
+    assert check.outcome is RestartOutcome.UNVERIFIED
+    assert check.pon_reregistered is True
+    assert not check.settled
+    assert guard.events == [("before", 0)]
+
+
+async def test_restart_verified_on_another_device_settles_nothing(
+    pinned: HuaweiOntClient, ont: FakeOnt, guard: RecordingGuard
+) -> None:
+    await pinned.perform("restart", expected_serial=SERIAL)
+    await _seen_down_then_ended(pinned, ont)
+    _age_restart(pinned, 150)
     _link_time(ont, 60)
     ont.pages[DEVICE] = ont.pages[DEVICE].replace(SERIAL, "48575443C0FFEE42")
     with pytest.raises(HuaweiOntWrongDeviceError):
+        await pinned.verify_restart()
+    assert guard.events == [("before", 0)]
+    assert pinned.last_logout is LogoutOutcome.CONFIRMED
+
+
+async def test_rejected_verification_login_is_recorded_and_keeps_the_record(
+    pinned: HuaweiOntClient, ont: FakeOnt, guard: RecordingGuard
+) -> None:
+    """The ONT proves the password wrong after the restart: never sent again."""
+    await pinned.perform("restart", expected_serial=SERIAL)
+    await _seen_down_then_ended(pinned, ont)
+    _age_restart(pinned, 150)
+    ont.password = "changed meanwhile"
+    with pytest.raises(HuaweiOntAuthenticationError):
+        await pinned.verify_restart()
+    assert guard.events == [("before", 0), ("rejected_kept", 2)]
+    assert not pinned.restart_pending
+
+
+async def test_abandoned_restart_sends_nothing(
+    guarded: HuaweiOntClient, ont: FakeOnt, guard: RecordingGuard
+) -> None:
+    """A caller that stops verifying ends it at once; the record stays."""
+    await guarded.perform("restart", expected_serial=SERIAL)
+    sent = len(ont.requests)
+    check = guarded.abandon_restart()
+    assert check is not None
+    assert check.outcome is RestartOutcome.UNVERIFIED
+    assert not guarded.restart_pending
+    assert guarded.abandon_restart() is None
+    assert len(ont.requests) == sent
+    with pytest.raises(HuaweiOntActionUnavailableError):
         await guarded.verify_restart()
     assert guard.events == [("before", 0)]
-    assert guarded.last_logout is LogoutOutcome.CONFIRMED
+
+
+def _slow_reset(ont: FakeOnt, *, answer: bool) -> tuple[asyncio.Event, asyncio.Event]:
+    """The reset form arrives, then hangs until released (then dropped or answered)."""
+    arrived = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _slow(request: web.Request) -> web.Response:
+        arrived.set()
+        await release.wait()
+        if answer:
+            return web.Response(text="ok", content_type="text/html")
+        ont.restarts += 1
+        ont.session_id = None
+        return _abort(request)
+
+    ont.hooks[SET_RESET] = _slow
+    return arrived, release
+
+
+async def _cancel_twice(task: asyncio.Future[Any]) -> None:
+    task.cancel()
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+async def _dispatched(client: HuaweiOntClient) -> None:
+    pending = client._pending_restart
+    if pending is not None and pending.dispatch is not None:
+        await asyncio.wait({pending.dispatch})
 
 
 async def test_restart_cancelled_after_dispatch_still_records_it(
     guarded: HuaweiOntClient, ont: FakeOnt, guard: RecordingGuard
 ) -> None:
     """The caller goes away while the restart's (missing) answer is awaited."""
-    arrived = asyncio.Event()
-    release = asyncio.Event()
-
-    async def _slow_drop(request: web.Request) -> web.Response:
-        arrived.set()
-        await release.wait()
-        ont.restarts += 1
-        ont.session_id = None
-        transport = request.transport
-        assert transport is not None
-        transport.abort()
-        return web.Response()
-
-    ont.hooks[SET_RESET] = _slow_drop
+    arrived, release = _slow_reset(ont, answer=False)
     task = asyncio.ensure_future(guarded.perform("restart", expected_serial=SERIAL))
     await arrived.wait()
     task.cancel()
-    await asyncio.sleep(0.05)
-    release.set()
     with pytest.raises(asyncio.CancelledError):
         await task
+    # Pending at once (the caller finds it so), before the form's fate is known.
+    assert guarded.restart_pending
+    release.set()
+    await _dispatched(guarded)
     # Not the ordinary logout path: the restart awaits its verification.
     assert LOGOUT not in [path for _, path in ont.requests]
     assert guarded.restart_pending
     assert guarded.last_logout is LogoutOutcome.RESTARTED
+    assert guard.events == [("before", 0)]
+
+
+async def test_restart_cancelled_twice_keeps_the_session_for_the_dispatch(
+    guarded: HuaweiOntClient, ont: FakeOnt, guard: RecordingGuard
+) -> None:
+    """A second cancellation no longer runs the ordinary logout during the form."""
+    arrived, release = _slow_reset(ont, answer=False)
+    task = asyncio.ensure_future(guarded.perform("restart", expected_serial=SERIAL))
+    await arrived.wait()
+    await _cancel_twice(task)
+    assert guarded.restart_pending
+    for _ in range(5):
+        await asyncio.sleep(0.01)
+    # Nothing after the form while it is in flight (no ordinary logout).
+    assert ont.requests[-1][1].startswith(SET_RESET)
+    release.set()
+    await _dispatched(guarded)
+    assert LOGOUT not in [path for _, path in ont.requests]
+    assert guarded.restart_pending
+    assert guarded.last_logout is LogoutOutcome.RESTARTED
+    assert guard.events == [("before", 0)]
+
+
+async def test_restart_answered_after_its_caller_left_is_logged_out(
+    guarded: HuaweiOntClient, ont: FakeOnt, guard: RecordingGuard
+) -> None:
+    """The dispatch, not the gone caller, logs out the session the ONT kept."""
+    arrived, release = _slow_reset(ont, answer=True)
+    task = asyncio.ensure_future(guarded.perform("restart", expected_serial=SERIAL))
+    await arrived.wait()
+    await _cancel_twice(task)
+    assert LOGOUT not in [path for _, path in ont.requests]
+    release.set()
+    await _dispatched(guarded)
+    paths = [path for _, path in ont.requests]
+    reset = next(i for i, path in enumerate(paths) if path.startswith(SET_RESET))
+    assert paths[reset + 1 :] == [SESSION_TOKEN, LOGOUT, DEVICE]
+    assert guarded.last_logout is LogoutOutcome.CONFIRMED
+    assert not guarded.restart_pending
+    assert guarded.last_result is not None
+    assert guarded.last_result.outcome is ActionOutcome.UNCONFIRMED
     assert guard.events == [("before", 0)]
 
 
@@ -479,30 +731,51 @@ async def test_restart_answered_stays_unsettled(
     result = await guarded.perform("restart", expected_serial=SERIAL)
     assert result.outcome is ActionOutcome.UNCONFIRMED
     assert guarded.last_logout is LogoutOutcome.CONFIRMED
+    assert not guarded.restart_pending
     assert guard.events == [("before", 0)]
 
 
-@pytest.mark.parametrize(
-    "page",
-    [
-        "<html></html>",
-        '<input type="text" id="onttoken" value="0123456789abcdef0123">',
-        '<input type="hidden" id="onttoken" value="short">',
-        '<input type="hidden" id="onttoken" value="0123456789abcdef0123" value="x">',
-        (
-            '<input type="hidden" id="onttoken" value="0123456789abcdef0123">'
-            '<input type="hidden" name="onttoken" value="0123456789abcdef0123">'
-        ),
-    ],
-)
-async def test_restart_without_a_clean_token_posts_nothing(
-    guarded: HuaweiOntClient, ont: FakeOnt, guard: RecordingGuard, page: str
+async def test_oversized_write_answer_still_reads_back(
+    guarded: HuaweiOntClient, ont: FakeOnt, guard: RecordingGuard
 ) -> None:
-    ont.hooks[MANAGE] = lambda _: web.Response(text=page, content_type="text/html")
-    with pytest.raises(HuaweiOntActionUnavailableError, match="restart token"):
-        await guarded.perform("restart", expected_serial=SERIAL)
-    assert not ont.writes
+    """An answer too large to read is an answer: the form arrived, the read-back decides."""
+
+    def _applied_oversized(_: web.Request) -> web.Response:
+        ont.led_switch = "1"
+        return web.Response(
+            body=b"x" * (MAX_RESPONSE_BYTES + 1), content_type="text/html"
+        )
+
+    ont.hooks[SET_LED] = _applied_oversized
+    result = await guarded.perform("status_leds", False, expected_serial=SERIAL)
+    assert result.outcome is ActionOutcome.CONFIRMED
+    assert result.state is False
     assert guard.events[-1][0] == "settled"
+
+
+async def test_switch_result_is_kept_when_cancelled_during_the_logout(
+    guarded: HuaweiOntClient, ont: FakeOnt
+) -> None:
+    """The read-back's result is known before the logout a cancellation may cut."""
+    release = asyncio.Event()
+    logout_started = asyncio.Event()
+
+    async def _slow_logout(_: web.Request) -> None:
+        logout_started.set()
+        await release.wait()
+
+    ont.hooks["/logout.cgi"] = _slow_logout
+    task = asyncio.ensure_future(
+        guarded.perform("status_leds", False, expected_serial=SERIAL)
+    )
+    await logout_started.wait()
+    await _cancel_twice(task)
+    result = guarded.last_result
+    assert result is not None
+    assert result.key == "status_leds"
+    assert result.outcome is ActionOutcome.CONFIRMED
+    assert result.state is False
+    release.set()
 
 
 # -- Refusals ------------------------------------------------------------------

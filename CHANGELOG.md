@@ -6,6 +6,35 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-15
+
+The **Restart** button is verified live on the HN8010Ts (over plain
+`http://`): the ONT restarted and its PON link was up again 63 seconds after
+the press. The button stays disabled by default, because a press drops the
+internet connection without a confirmation. Over plain `http://` every
+restart ends with a repair issue that you confirm after checking the ONT;
+polling resumes after that.
+
+### Added
+
+- **Restart checked on the device.** The restart form is dropped unanswered
+  by the ONT, which alone proves nothing: the login's pause record is marked
+  on disk as that entry's restart before the form may leave, no logout is
+  sent, and every login stays blocked (also across restarts of Home
+  Assistant) until the restart is proven. After 40 quiet seconds only the
+  entry that sent it checks it, without a password: the restart's own
+  session is probed every 15 seconds. A restart is verified only from
+  evidence seen in this order within ten minutes: that session served the
+  restart page right before the form, then the ONT stopped answering, then
+  that session got exactly the "not logged in" page, then one login (only
+  for an `https://` address pinned to the ONT's certificate, not before
+  three minutes) showed the enrolled serial number and a PON link time
+  shorter than the time since the form. Over plain `http://` no password is
+  sent after a restart, so the owner confirms it. Anything else keeps the
+  pause with a "restart not verified" repair issue; the form is never sent
+  again by itself. A cancellation after the form may have left still records
+  the restart (or the unconfirmed switch change); one before posts nothing.
+
 ## [0.1.0] - 2026-12-14
 
 First public release. Verified live on an **HN8010Ts** (hardware 20D2.A,
@@ -113,5 +142,6 @@ yet (planned for 0.2.0).
   web-interface session; disable polling while you use the web interface.
 - The restart is not verified live yet; its button is disabled by default.
 
-[Unreleased]: https://github.com/numanx11/ha-huawei-ont/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/numanx11/ha-huawei-ont/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/numanx11/ha-huawei-ont/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/numanx11/ha-huawei-ont/releases/tag/v0.1.0

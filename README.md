@@ -91,7 +91,7 @@ your router routes it; see [Troubleshooting](#cannot-connect).
 
 | Model | PON | Hardware | Firmware | Status |
 |---|---|---|---|---|
-| HN8010Ts | XGS-PON | 20D2.A | V5R020C10S120 (`CfgMode` COMMON5, English) | **Verified live**: every reading, the status LED and power-saving switches. Restart: not verified live yet (button disabled by default). |
+| HN8010Ts | XGS-PON | 20D2.A | V5R020C10S120 (`CfgMode` COMMON5, English) | **Verified live**: every reading, the status LED and power-saving switches, and the restart (button disabled by default). |
 
 Support is a **registry entry** per verified model and firmware variant
 (`huawei_ont/registry.py`): its login procedure, the fingerprint of its login
@@ -99,8 +99,8 @@ page's submit handler, the page variables that select that procedure, the
 token formats, its "not logged in" page, and the layout of its status pages.
 The HN8010Ts entry was built from an owner capture of this device and has run
 live in Home Assistant 2026.12.2 since 2026-12-14: every reading, the status
-LEDs switch and the power-saving switch work. The restart has not been
-verified live yet; its button stays disabled by default (see
+LEDs switch and the power-saving switch work. The restart was verified live
+on 2026-12-15, over plain `http://`; its button stays disabled by default (see
 [Changing the ONT](#changing-the-ont-switches-and-restart)).
 
 **Any other model or variant is not supported**: the integration reads the
@@ -240,7 +240,7 @@ link to the web interface.
 | Memory usage | % | diagnostic | yes | The ONT's memory use. |
 | Status LEDs | on/off | configuration | yes | Switches the ONT's status LEDs on or off. |
 | Power saving | on/off | configuration | yes | The ONT's power saving mode (APM). |
-| Restart | button | configuration | no | Restarts the ONT. **The internet connection drops for about two minutes.** Disabled by default: a press drops everyone's connection without a confirmation, and the restart is not verified live yet. See below before you enable it. |
+| Restart | button | configuration | no | Restarts the ONT. **The internet connection drops for about two minutes.** Disabled by default: a press drops everyone's connection without a confirmation. See below before you enable it. |
 
 The line page values, the LAN port and the CPU values come from pages of the
 same session (one more page per poll: the line page also carries the port);
@@ -264,45 +264,62 @@ cancelled after the form may have left), the switch shows *unknown* and
 setting in the web interface, then confirm the issue.
 
 **Restart:** the ONT drops the restart request unanswered and restarts (the
-captured behavior); the internet connection is down for about two minutes.
-An unanswered request alone proves nothing (it may have been lost while the
-ONT kept running, with Home Assistant's session still open), so:
+captured behavior: its Ethernet link drops about 20 seconds after the form,
+and the PON link is up again within about two minutes); the internet
+connection is down for about two minutes. An unanswered request alone proves
+nothing (it may have been lost while the ONT kept running, with Home
+Assistant's session still open), so:
 
 1. Before the form may leave, the login's pause record on disk is marked as
    this entry's restart (if that cannot be written, nothing is posted). It
    blocks every login, to every ONT, until the restart is proven, also
-   across restarts of Home Assistant. No logout is sent.
-2. For three minutes nothing at all is sent to any ONT: no poll, no action,
-   no config flow, not even a config flow's certificate probe. Entities are
+   across restarts of Home Assistant. From then on the restart owns the
+   session: no logout is sent, also when the action is cancelled (however
+   often) while the form is on its way.
+2. For 40 seconds nothing at all is sent to any ONT: no poll, no action, no
+   config flow, not even a config flow's certificate probe. Entities are
    unavailable.
-3. Then only the entry that sent the restart checks it: it asks for the
-   device page with the restart's own session and nothing else, every 30
-   seconds while the ONT does not answer, for up to ten minutes after the
-   restart. If that session still gets the device page, the ONT did not
-   restart: that session is logged out and the check ends. If the session
-   gets exactly the ONT's "not logged in" page, one login reads the ONT: the
-   restart is **verified** when the PON link came up after the restart was
-   sent (or, if the link time cannot be read, when the ONT was seen not
-   answering after the restart and came back). Only then, and only with a
-   clean logout, do logins resume by themselves.
-4. Anything else (the ONT did not restart, the check found no proof, the ten
-   minutes ran out, Home Assistant restarted or the entry was reloaded
-   meanwhile) keeps the pause, with a repair issue **"A restart of the ONT …
-   was not verified"**: check the ONT and confirm it. The restart form is
-   never sent again by itself.
+3. Then only the entry that sent the restart checks it, without a password:
+   every 15 seconds it asks for the device page with the restart's own
+   session (which served the restart page right before the form left), and
+   nothing else.
+   - No connection or no answer: the ONT is down; checked again.
+   - The device page: that session still works. Unless the page shows the
+     enrolled serial number, nothing more is sent to that address. Within
+     the first three minutes it is checked again (the ONT may not have gone
+     down yet); after that, or after the ONT was seen down, the ONT did not
+     restart: that session is logged out and the check ends.
+   - Exactly the ONT's "not logged in" page: the session ended. If the ONT
+     was not seen down before, the check ends there (the session may simply
+     have expired; a PON re-registration alone is no restart either).
+4. Only for an `https://` address pinned to the ONT's certificate does one
+   login follow, not before three minutes after the form (the PON link is up
+   again by then): the restart is **verified** when the ONT reports the
+   enrolled serial number and a PON link time shorter than the time since
+   the form was sent, read within ten minutes. Only then, and only with a
+   clean logout, do logins resume by themselves. **Over plain `http://` no
+   password is sent after a restart**: another device could answer at the
+   address, and the "not logged in" page does not tell them apart. So a
+   restart that went as expected ends with the repair issue too, and
+   diagnostics show that the ONT was seen down and the old session ended.
+5. Anything else (the ONT did not restart, the check found no proof, the ten
+   minutes ran out, Home Assistant restarted, was too busy or reloaded the
+   entry meanwhile) keeps the pause, with a repair issue **"A restart of the
+   ONT … was not verified"**: check the ONT and confirm it. However the
+   check ends, it ends the same way: it stops at once, sends nothing more,
+   and the issue shows. The restart form is never sent again by itself.
 
 An ONT that answers the restart form instead of dropping it is an
 unconfirmed change: logins pause with the same repair issue. Diagnostics
 report the check's outcome and, separately, whether the ONT was seen not
-answering, whether the old session ended and whether the PON re-registered
+answering, whether the old session ended, whether the PON re-registered
 (a re-registration alone is no proof of a restart: a fiber outage does it
-too).
+too), whether the login was sent, what its logout achieved and whether the
+attempt was settled.
 
-The **Restart** button is **disabled by default**, for two reasons: Home
-Assistant asks for no confirmation before a press drops the internet
-connection, and the restart has not been verified live on the reference
-device yet (the switches have). Enable it under the device's entities if you
-want it. It is unavailable while an ONT restarts, while logins are paused and
+The **Restart** button is **disabled by default**, because Home Assistant
+asks for no confirmation before a press drops the internet connection. Enable
+it under the device's entities if you want it. It is unavailable while an ONT restarts, while logins are paused and
 once the entry stopped (a press would be refused then); it stays available
 after an ordinary failed poll, when a restart is wanted most. There is no
 confirmation for a press, an automation or a `button.press` action either. If
@@ -330,7 +347,7 @@ nothing at all until it ends, also across a reload of an entry; only the
 entry that sent the restart sends its check. A login pause (from a restart or
 any unsettled login) blocks every login and action; a config flow's
 certificate probe of an `https://` address, which sends no credentials, is
-still made then.
+still made then (under the same lock, so never while an action runs).
 
 The values come from the ONT's own optical record (never the OLT's record on the
 same page) and the PON state from the device page. A value is only reported
@@ -422,8 +439,9 @@ login, the device, optical, line, status-LED and power-saving pages, the
 logout token request, the logout, and the device page once more (it must get
 the "not logged in" page again). A poll never reads the restart page and never
 posts a form besides the login and logout. The check after a restart is the
-device page with the restart's session (see "Changing the ONT"), then, only if
-that session ended, one poll as above.
+device page with the restart's session (see "Changing the ONT"), then, only
+for a pinned `https://` address and only after the ONT was seen down and that
+session ended, one poll as above.
 
 Polls, setup checks and reconfiguration never overlap: they share one lock
 (for every ONT, because two addresses may reach the same one), so Home
@@ -520,11 +538,14 @@ integrations). To poll on your own schedule, disable polling for the entry
 - **Old TLS.** Some ONTs only offer outdated TLS versions or ciphers that
   current Python refuses; use `http://` with the acknowledgement on such
   devices.
-- **The restart is not verified live yet.** The three actions follow the
-  forms the owner of the reference device used in its web interface
-  (recorded). The status LED and power-saving switches have been verified
-  live on that device; the restart has not been pressed from Home Assistant
-  yet, which is why its button is disabled by default. Assumptions the
+- **The actions are verified on one device only.** The three actions follow
+  the forms the owner of the reference device used in its web interface
+  (recorded), and all three have been verified live from Home Assistant on
+  that device: the two switches, and one restart over plain `http://` (the
+  ONT was seen down, the old session ended, and the PON link was up again 63
+  seconds after the press; the owner then confirmed the repair issue). The
+  automatic confirmation, for an `https://` address pinned to the ONT's
+  certificate, has only been tested against the emulator. Assumptions the
   switches still rely on, and what happens if one is wrong on another
   firmware:
   - *The answer to the status-LED form*: not relied on; the read-back of the
@@ -536,8 +557,8 @@ integrations). To poll on your own schedule, disable polling for the entry
     state and the change is reported as **not applied**; a token answer that
     is not in the verified format posts nothing.
 
-  For the restart, not recorded: *the format of the restart page's hidden
-  token* (assumed: 16 to 128 letters and digits). A value of another form
+  For the restart: *the format of the restart page's hidden token* (accepted:
+  16 to 128 letters and digits, which fits the reference device). A value of another form
   posts nothing (`action_unavailable`); a value of that form that the ONT
   does not accept should make it answer the form instead of restarting,
   which is an unconfirmed change with a login pause. There is no read-back
@@ -550,8 +571,14 @@ integrations). To poll on your own schedule, disable polling for the entry
   drops for another reason (a network glitch) is not taken as a restart: it
   is only verified on the device (see above), otherwise logins stay paused
   with a repair issue. A connection that cannot be opened sends nothing and
-  is not a restart; any answer from the ONT, even a partial one, is an
-  unconfirmed change.
+  is not a restart; any answer from the ONT, even a partial one (or one too
+  large to read), is an unconfirmed change. Over plain `http://` a restart
+  is never verified by Home Assistant alone (no password goes to the address
+  after a restart): confirm the repair issue after checking the ONT. The
+  check's timing rests on the reference device (down from about 20 seconds
+  after the form, back within two minutes); an ONT that comes back before
+  the first check at 40 seconds is not seen down, so its restart is not
+  verified either.
 
 ## Troubleshooting
 

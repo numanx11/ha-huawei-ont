@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 import logging
 from types import MappingProxyType
-from typing import Protocol
+from typing import Literal, Protocol
 
 import aiohttp
 from yarl import URL
@@ -22,7 +22,9 @@ from .const import (
     MAX_COOKIE_LENGTH,
     MAX_RESPONSE_BYTES,
     REQUEST_INTERVAL,
-    RESTART_QUIET,
+    RESTART_LOGIN_DELAY,
+    RESTART_PROBE_DELAY,
+    RESTART_PROBE_INTERVAL,
     RESTART_VERIFY_TIMEOUT,
 )
 from .exceptions import (
@@ -149,7 +151,10 @@ class LoginGuard(Protocol):
     * :meth:`rejected`: the ONT proved the credentials wrong (its failure
       counter went up by exactly one, nothing else changed). Record that
       these credentials must not be sent again **before** clearing the
-      record, so that no crash can lose both.
+      record, so that no crash can lose both. The verification login of a
+      restart is covered by the restart's record, which stays: it reports a
+      rejection with ``settle=False`` (record the rejection, keep the
+      record).
     * :meth:`settled`: the session the login opened served a protected page
       and then got the device's logged-out answer after the logout.
 
@@ -170,8 +175,11 @@ class LoginGuard(Protocol):
     async def before_write(self, action: ActionSpec) -> None:
         """Record that ``action``'s form is about to be posted; raise to prevent it."""
 
-    async def rejected(self) -> None:
-        """The ONT proved this submission's credentials wrong; record it, then clear."""
+    async def rejected(self, *, settle: bool = True) -> None:
+        """The ONT proved this submission's credentials wrong; record it, then clear.
+
+        ``settle=False``: record the rejection only; the record stays.
+        """
 
     async def settled(self) -> None:
         """The submission left nothing open on the ONT; clear the record."""
@@ -208,23 +216,39 @@ class _Cookie:
 
 @dataclass(slots=True, kw_only=True)
 class _PendingRestart:
-    """A restart dropped unanswered, until :meth:`HuaweiOntClient.verify_restart` ends."""
+    """A restart whose form may have left, until its verification ends.
+
+    It owns the restart's session from the moment the form may leave: the
+    ordinary logout never touches that session. The dispatch decides what
+    happens to it: logged out when the form was answered or never sent,
+    otherwise kept (never logged) for :meth:`HuaweiOntClient.verify_restart`.
+    """
 
     entry: ModelEntry
     cookie: _Cookie = field(repr=False)
-    """The restart's session (kept to check that it ended; never logged)."""
+    """The restart's session; it served the restart page right before."""
 
     baseline: bytes | None = field(repr=False)
     """The answer without a session right before the restart's login."""
 
     device_page: str | None = field(repr=False)
     serial: str = field(repr=False)
+    """The enrolled serial number the restart's session reported."""
+
     sent_at: float
     """Loop time right before the form could leave."""
 
-    quiet_until: float
+    probe_from: float
+    login_from: float
     deadline: float
+    dispatch: asyncio.Future[ActionResult] | None = field(default=None, repr=False)
+    """The task that sends the form and decides what its answer means."""
+
     seen_unreachable: bool = False
+    session_ended: bool = False
+
+
+type _Probe = Literal["down", "ended", "open", "other"]
 
 
 def _set_cookies(headers: Iterable[str]) -> list[tuple[str, str]]:
@@ -285,9 +309,16 @@ class HuaweiOntClient:
     way: one login, the action's page, at most one form POST, a read-back,
     and the logout. A restart is not answered and sends no logout; until
     :meth:`verify_restart` reaches a final outcome the client sends no login
-    (:class:`HuaweiOntRestartPendingError`). ``restart_quiet`` is how long
-    after the restart nothing is sent, ``restart_timeout`` when its
-    verification gives up.
+    (:class:`HuaweiOntRestartPendingError`). The restart's timeline:
+    nothing is sent for ``restart_probe_delay`` seconds, then the restart's
+    session is probed every ``restart_probe_interval`` seconds, the
+    verification login is not sent before ``restart_login_delay`` seconds,
+    and the verification gives up after ``restart_timeout`` seconds.
+    ``endpoint_pinned`` states that the caller pinned the ONT's certificate
+    on ``session`` (HTTPS), so that no other device can answer at the
+    address: only then does :meth:`verify_restart` send its verification
+    login. Without it a restart is never confirmed by the client (no
+    credentials go to a device that may have taken the ONT's place).
     """
 
     def __init__(
@@ -306,8 +337,11 @@ class HuaweiOntClient:
         expected_model: str | None = None,
         first_enrollment: bool = False,
         registry: Sequence[ModelEntry] | None = None,
-        restart_quiet: float = RESTART_QUIET,
+        restart_probe_delay: float = RESTART_PROBE_DELAY,
+        restart_probe_interval: float = RESTART_PROBE_INTERVAL,
+        restart_login_delay: float = RESTART_LOGIN_DELAY,
         restart_timeout: float = RESTART_VERIFY_TIMEOUT,
+        endpoint_pinned: bool = False,
     ) -> None:
         """Initialize the client. Nothing is sent until a method is awaited."""
         self._base_url = URL(normalize_url(url))
@@ -341,8 +375,12 @@ class HuaweiOntClient:
         self._last_logout: LogoutOutcome | None = None
         self._last_logout_token_shape: str | None = None
         self._action_pending = False
-        self._restart_quiet = restart_quiet
+        self._last_result: ActionResult | None = None
+        self._restart_probe_delay = restart_probe_delay
+        self._restart_probe_interval = restart_probe_interval
+        self._restart_login_delay = restart_login_delay
         self._restart_timeout = restart_timeout
+        self._endpoint_pinned = endpoint_pinned
         self._pending_restart: _PendingRestart | None = None
 
     def __repr__(self) -> str:
@@ -398,13 +436,25 @@ class HuaweiOntClient:
 
     @property
     def restart_pending(self) -> bool:
-        """Return whether a restart awaits :meth:`verify_restart` (no login until then)."""
+        """Return whether a restart awaits :meth:`verify_restart` (no login until then).
+
+        From the moment its form may leave, also while it is being sent.
+        """
         return self._pending_restart is not None
 
     @property
     def action_pending(self) -> bool:
         """Return whether the last session posted a write whose effect is not established."""
         return self._action_pending
+
+    @property
+    def last_result(self) -> ActionResult | None:
+        """Return what the last session's write action established, once known.
+
+        Set before that session's logout, so a caller cancelled during the
+        logout still finds it; reset by the next login.
+        """
+        return self._last_result
 
     def _entries(self) -> Sequence[ModelEntry]:
         return entries() if self._registry is None else self._registry
@@ -701,8 +751,9 @@ class HuaweiOntClient:
         """Log in; ``verification``: the one login of :meth:`verify_restart`.
 
         That login is covered by the restart's own unsettled record: the
-        guard is neither asked again nor told of a rejection, and the session
-        counts as holding a pending write until the restart is confirmed.
+        guard is not asked again, a proven rejection is recorded without
+        settling that record, and the session counts as holding a pending
+        write until the restart is confirmed.
         """
         if self._pending_restart is not None and not verification:
             raise HuaweiOntRestartPendingError
@@ -712,6 +763,7 @@ class HuaweiOntClient:
         self._baseline = None
         self._entry = None
         self._action_pending = verification
+        self._last_result = None
         before = await self.inspect_login_page()
         entry = self._preflight(before)
         self._entry = entry
@@ -786,8 +838,8 @@ class HuaweiOntClient:
         except HuaweiOntError as err:
             raise HuaweiOntLoginOutcomeUnknownError from err
         if _proves_rejection(before, after):
-            if self._guard is not None and not verification:
-                await self._guard.rejected()
+            if self._guard is not None:
+                await self._guard.rejected(settle=not verification)
             remaining = None
             if after.locked:
                 remaining = 0
@@ -907,9 +959,14 @@ class HuaweiOntClient:
         """Log out, even if the caller is cancelled meanwhile (bounded).
 
         Only a confirmed logout settles the guard's record; otherwise the
-        session may still be open on the ONT and the record stays.
+        session may still be open on the ONT and the record stays. The
+        session of a restart whose form may have left is not this path's:
+        the restart's dispatch decides what happens to it.
         """
         if self._owned is None:
+            return
+        pending = self._pending_restart
+        if pending is not None and pending.cookie is self._owned:
             return
         task = asyncio.create_task(self.logout())
         try:
@@ -1002,11 +1059,13 @@ class HuaweiOntClient:
             data, _ = await self._read(entry)
         return data
 
-    async def _read(self, entry: ModelEntry) -> tuple[OntData, float | None]:
+    async def _read(
+        self, entry: ModelEntry
+    ) -> tuple[OntData, tuple[float, float] | None]:
         """Read the entry's pages in the open session.
 
-        Returns the reading and the loop time at which the line page was
-        requested (``None``: no line page).
+        Returns the reading and the loop times at which the line page was
+        requested and received (``None``: no line page).
         """
         layout = entry.layout
         page = self._device_page or ""
@@ -1023,11 +1082,13 @@ class HuaweiOntClient:
         pages: dict[str, str | None] = {}
         line: LineInfo | None = None
         link_since: datetime | None = None
-        requested_at: float | None = None
+        timing: tuple[float, float] | None = None
         if layout.line is not None:
-            requested_at = asyncio.get_running_loop().time()
+            loop = asyncio.get_running_loop()
+            requested_at = loop.time()
             text = await self._optional_page(layout.line.path, pages)
             received = datetime.now(UTC)
+            timing = (requested_at, loop.time())
             if text is not None:
                 line, odd = parse_line_page(text, layout.line)
                 unexpected |= odd
@@ -1066,7 +1127,7 @@ class HuaweiOntClient:
             settings=MappingProxyType(settings),
             unexpected=frozenset(unexpected),
         )
-        return data, requested_at
+        return data, timing
 
     # -- Write actions --------------------------------------------------------
 
@@ -1142,9 +1203,7 @@ class HuaweiOntClient:
                 "nothing was posted"
             )
         if current is value:
-            return ActionResult(
-                key=action.key, outcome=ActionOutcome.ALREADY_SET, state=current
-            )
+            return self._result(action, ActionOutcome.ALREADY_SET, current)
         token: str | None = None
         if action.token_source is TokenSource.SESSION_TOKEN:
             answer = await self._exchange(
@@ -1165,19 +1224,26 @@ class HuaweiOntClient:
                     "nothing was posted"
                 )
         await self._prepare_write(action)
-        await self._send_write(action, action.form(value, token))
+        await self._send_write(action, action.form(value, token), self._owned)
         try:
             after = parse_setting(await self.get_page(action.page_path), action)
         except HuaweiOntError as err:
             _LOGGER.debug("Read-back failed: %s", err)
             after = None
         if after is None:
-            return ActionResult(key=action.key, outcome=ActionOutcome.UNCONFIRMED)
+            return self._result(action, ActionOutcome.UNCONFIRMED)
         self._action_pending = False
         outcome = (
             ActionOutcome.CONFIRMED if after is value else ActionOutcome.NOT_APPLIED
         )
-        return ActionResult(key=action.key, outcome=outcome, state=after)
+        return self._result(action, outcome, after)
+
+    def _result(
+        self, action: ActionSpec, outcome: ActionOutcome, state: bool | None = None
+    ) -> ActionResult:
+        """Record (before the logout) and return what the action established."""
+        self._last_result = ActionResult(key=action.key, outcome=outcome, state=state)
+        return self._last_result
 
     async def _prepare_write(self, action: ActionSpec) -> None:
         """Let the guard record the write, then wait for the request's turn.
@@ -1188,13 +1254,16 @@ class HuaweiOntClient:
             await self._guard.before_write(action)
         await self._pace()
 
-    async def _send_write(self, action: ActionSpec, form: Mapping[str, str]) -> bool:
+    async def _send_write(
+        self, action: ActionSpec, form: Mapping[str, str], cookie: _Cookie | None
+    ) -> bool:
         """Post the action's form; return whether the ONT answered at all.
 
         Called right after :meth:`_prepare_write` (no wait in between). Any
-        answer counts, also one whose body or headers could not be read.
-        From here on the attempt stays unsettled unless the effect is
-        established. A request that could not be sent at all raises.
+        answer counts, also one whose body or headers could not be read, or
+        that was too large to read. From here on the attempt stays unsettled
+        unless the effect is established. A request that could not be sent
+        at all raises.
         """
         self._action_pending = True
         try:
@@ -1202,7 +1271,7 @@ class HuaweiOntClient:
                 "POST",
                 action.form_path,
                 data=form,
-                cookie=self._owned,
+                cookie=cookie,
                 referer=action.page_path,
             )
         except (HuaweiOntUnreachableError, HuaweiOntCertificateError):
@@ -1211,6 +1280,9 @@ class HuaweiOntClient:
         except HuaweiOntAnswerLostError as err:
             _LOGGER.debug("The action's answer was lost: %s", err)
             return err.answered
+        except HuaweiOntError as err:
+            # An answer arrived but could not be taken (an oversized one).
+            _LOGGER.debug("The action's answer was not readable: %s", err)
         return True
 
     async def _restart(
@@ -1224,82 +1296,124 @@ class HuaweiOntClient:
             )
         form = action.form(None, token)
         await self._prepare_write(action)
-        # From here the form may leave: what its answer (or the lack of one)
-        # means is recorded even if the caller is cancelled meanwhile.
-        task = asyncio.ensure_future(
-            self._dispatch_restart(entry, action, form, serial)
-        )
-        try:
-            return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            await asyncio.wait(
-                {task}, timeout=self._timeout_seconds + self._request_interval
-            )
-            if task.done() and not task.cancelled():
-                task.exception()  # retrieved: the caller is gone
-            raise
-
-    async def _dispatch_restart(
-        self,
-        entry: ModelEntry,
-        action: ActionSpec,
-        form: Mapping[str, str],
-        serial: str,
-    ) -> ActionResult:
         owned = self._owned
-        if owned is None:  # pragma: no cover - the session is checked before
+        if owned is None:  # pragma: no cover - the page was just read with it
             raise HuaweiOntSessionLostError("Not logged in to the ONT")
+        # From here the form may leave. The restart is pending at once (no
+        # login, and a caller that goes away finds it so, however often it
+        # is cancelled) and owns the session: only its dispatch decides what
+        # the answer, or the lack of one, means.
         sent_at = asyncio.get_running_loop().time()
-        if await self._send_write(action, form):
-            # The ONT answered (even partly) instead of restarting as
-            # captured: its state is unknown and the attempt stays unsettled
-            # (after the logout).
-            return ActionResult(key=action.key, outcome=ActionOutcome.UNCONFIRMED)
-        # Sent and dropped unanswered (connection closed or reset, or no
-        # answer in time), as when the ONT restarts. That is no proof: the
-        # session stays this client's, unsettled and not logged out, until
-        # verify_restart() establishes what happened.
-        self._pending_restart = _PendingRestart(
+        pending = _PendingRestart(
             entry=entry,
             cookie=owned,
             baseline=self._baseline,
             device_page=self._device_page,
             serial=serial,
             sent_at=sent_at,
-            quiet_until=sent_at + self._restart_quiet,
+            probe_from=sent_at + self._restart_probe_delay,
+            login_from=sent_at + self._restart_login_delay,
             deadline=sent_at + self._restart_timeout,
         )
-        self._owned = None
-        self._device_page = None
-        self._baseline = None
-        self._last_logout = LogoutOutcome.RESTARTED
-        self._last_logout_token_shape = None
-        return ActionResult(key=action.key, outcome=ActionOutcome.RESTARTING)
+        self._pending_restart = pending
+        task = asyncio.ensure_future(self._dispatch_restart(pending, action, form))
+        task.add_done_callback(_retrieve)
+        pending.dispatch = task
+        return await asyncio.shield(task)
+
+    async def _dispatch_restart(
+        self,
+        pending: _PendingRestart,
+        action: ActionSpec,
+        form: Mapping[str, str],
+    ) -> ActionResult:
+        """Send the restart form and settle what its answer means (never cancelled by the caller)."""
+        try:
+            answered = await self._send_write(action, form, pending.cookie)
+        except (HuaweiOntUnreachableError, HuaweiOntCertificateError):
+            # Nothing was sent: the session is logged out as usual.
+            await self._release_restart(pending)
+            raise
+        if answered:
+            # The ONT answered (even partly) instead of restarting as
+            # captured: its state is unknown and the attempt stays unsettled
+            # (after the logout).
+            await self._release_restart(pending)
+            return self._result(action, ActionOutcome.UNCONFIRMED)
+        # Sent and dropped unanswered (connection closed or reset, or no
+        # answer in time), as when the ONT restarts. That is no proof: the
+        # session stays the restart's, unsettled and not logged out, until
+        # verify_restart() establishes what happened.
+        if self._owned is pending.cookie:
+            self._owned = None
+            self._device_page = None
+            self._baseline = None
+            self._last_logout = LogoutOutcome.RESTARTED
+            self._last_logout_token_shape = None
+        return self._result(action, ActionOutcome.RESTARTING)
+
+    async def _release_restart(self, pending: _PendingRestart) -> None:
+        """Hand the session back and log it out: the form did not restart the ONT.
+
+        The restart stays pending (and owns the session) until the logout is
+        done, so no other path logs out the same session meanwhile.
+        """
+        try:
+            if self._owned is pending.cookie:
+                await self.logout()
+        finally:
+            if self._pending_restart is pending:
+                self._pending_restart = None
+
+    def abandon_restart(self) -> RestartCheck | None:
+        """End a pending restart's verification without sending anything.
+
+        For a caller that stops verifying (its own pause ended, or the owner
+        checked the ONT): the restart stays unverified, the login guard's
+        record stays, and the client logs in again as usual. Returns the
+        evidence gathered so far (:attr:`RestartOutcome.UNVERIFIED`), or
+        ``None`` if no restart was pending.
+        """
+        pending = self._pending_restart
+        if pending is None:
+            return None
+        self._pending_restart = None
+        return _check(pending, RestartOutcome.UNVERIFIED)
 
     async def verify_restart(self) -> RestartCheck:
         """Take one step towards establishing whether the restart happened.
 
-        Sends nothing before ``restart_quiet`` seconds after the restart
-        (:attr:`RestartOutcome.WAITING`). Then each call asks the ONT for the
-        device page with the restart's own session, and nothing else:
+        Sends nothing while the form is being sent and for
+        ``restart_probe_delay`` seconds after it (:attr:`RestartOutcome.WAITING`,
+        with :attr:`RestartCheck.retry_after`). Then each step asks the ONT
+        for the device page with the restart's own session (which served the
+        restart page right before the form left), and nothing else:
 
         * no connection or no answer: the ONT is down (remembered), WAITING;
-        * the device page: the session is still open, so the ONT did not
-          restart; that session is logged out, :attr:`RestartOutcome.NOT_RESTARTED`;
+        * the device page: the session is still open. Unless it reports the
+          enrolled serial number, nothing more is sent
+          (:class:`HuaweiOntWrongDeviceError`). Before ``restart_login_delay``
+          seconds without the ONT seen down, WAITING (it may not have gone
+          down yet); otherwise the ONT did not restart: that session is
+          logged out, :attr:`RestartOutcome.NOT_RESTARTED`;
         * exactly the logged-out page recorded before the restart's login:
-          the session ended. Then one verification login (covered by the
-          restart's record, so the guard is not asked again) checks the
-          serial number and reads the ONT: the PON link came up after the
-          restart was sent, or, if the link time is not known, the ONT was
-          seen down: :attr:`RestartOutcome.CONFIRMED`, and the clean logout
-          of that login settles the record. A link up since before the
-          restart is NOT_RESTARTED, anything else UNVERIFIED;
+          the session ended. If the ONT was not seen down before, or the
+          endpoint is not pinned (``endpoint_pinned``), that is all the
+          evidence there will be: UNVERIFIED, without a login (the session
+          may have expired, or another device may answer at the address).
+          Otherwise one verification login (covered by the restart's
+          record), not before ``restart_login_delay`` seconds, checks the
+          serial number and reads the ONT: CONFIRMED when the PON link time
+          is shorter than the time since the restart was sent (and was read
+          before the deadline), NOT_RESTARTED when the link has been up since
+          before it, else UNVERIFIED. Only a confirmed restart lets the clean
+          logout of that login settle the record
+          (:attr:`RestartCheck.settled`);
         * anything else: WAITING.
 
         After ``restart_timeout`` seconds the verification ends as
         UNVERIFIED without sending anything. Every outcome but WAITING is
-        final: the client then logs in again as usual, and the guard's
-        record stays unless the restart was confirmed. Errors of the
+        final: the client then logs in again as usual. Errors of the
         verification login are raised (also final). Raises
         :class:`HuaweiOntActionUnavailableError` when no restart awaits
         verification.
@@ -1310,70 +1424,112 @@ class HuaweiOntClient:
                 raise HuaweiOntActionUnavailableError(
                     "No restart awaits verification; nothing was sent"
                 )
-            now = asyncio.get_running_loop().time()
+            loop = asyncio.get_running_loop()
+            now = loop.time()
             if now >= pending.deadline:
-                self._pending_restart = None
-                return RestartCheck(
-                    outcome=RestartOutcome.UNVERIFIED,
-                    seen_unreachable=pending.seen_unreachable,
-                )
-            if now < pending.quiet_until:
-                return RestartCheck(outcome=RestartOutcome.WAITING)
-            ended = await self._probe_restart(pending)
-            if ended is None:
-                return RestartCheck(
-                    outcome=RestartOutcome.WAITING,
-                    seen_unreachable=pending.seen_unreachable,
-                )
+                return self._conclude(pending, RestartOutcome.UNVERIFIED)
+            if pending.dispatch is not None and not pending.dispatch.done():
+                return self._wait(pending, pending.probe_from - now)
+            if not pending.session_ended:
+                if now < pending.probe_from:
+                    return self._wait(pending, pending.probe_from - now)
+                check = await self._probe_step(pending)
+                if check is not None:
+                    return check
+                now = loop.time()
+                if now >= pending.deadline:
+                    return self._conclude(pending, RestartOutcome.UNVERIFIED)
+            if now < pending.login_from:
+                return self._wait(pending, pending.login_from - now)
+            return await self._verification_login(pending)
+
+    def _wait(self, pending: _PendingRestart, delay: float) -> RestartCheck:
+        retry_after = delay if delay > 0 else self._restart_probe_interval
+        return _check(pending, RestartOutcome.WAITING, retry_after=retry_after)
+
+    def _conclude(
+        self, pending: _PendingRestart, outcome: RestartOutcome
+    ) -> RestartCheck:
+        """End the verification with ``outcome``, without sending anything."""
+        if self._pending_restart is pending:
             self._pending_restart = None
-            if not ended:
-                await self._end_restart_session(pending)
-                return RestartCheck(
-                    outcome=RestartOutcome.NOT_RESTARTED,
-                    seen_unreachable=pending.seen_unreachable,
-                )
-            async with self._logged_in(verification=True) as entry:
-                self._check_identity(entry, pending.serial)
-                data, requested_at = await self._read(entry)
-                reregistered = _came_up_after(data, requested_at, pending.sent_at)
-                if reregistered is None:
-                    outcome = (
-                        RestartOutcome.CONFIRMED
-                        if pending.seen_unreachable
-                        else RestartOutcome.UNVERIFIED
-                    )
-                elif reregistered:
-                    outcome = RestartOutcome.CONFIRMED
-                else:
-                    outcome = RestartOutcome.NOT_RESTARTED
-                # Only a confirmed restart lets this login's clean logout
-                # settle the record.
-                self._action_pending = outcome is not RestartOutcome.CONFIRMED
-        return RestartCheck(
-            outcome=outcome,
-            seen_unreachable=pending.seen_unreachable,
-            session_ended=True,
+        return _check(pending, outcome)
+
+    async def _probe_step(self, pending: _PendingRestart) -> RestartCheck | None:
+        """Probe the restart's session; ``None``: go on to the verification login."""
+        probe, text = await self._probe_restart(pending)
+        if probe == "down":
+            pending.seen_unreachable = True
+            return self._wait(pending, 0)
+        if probe == "open":
+            reported = parse_device_page(text, pending.entry.layout).serial_number
+            if reported != pending.serial:
+                # Not the enrolled ONT: its session is not ours to end.
+                self._conclude(pending, RestartOutcome.UNVERIFIED)
+                raise HuaweiOntWrongDeviceError(reported=reported is not None)
+            now = asyncio.get_running_loop().time()
+            if not pending.seen_unreachable and now < pending.login_from:
+                # Still up: the ONT may not have gone down yet.
+                wait = min(self._restart_probe_interval, pending.login_from - now)
+                return self._wait(pending, wait)
+            self._conclude(pending, RestartOutcome.NOT_RESTARTED)
+            await self._end_restart_session(pending)
+            return _check(
+                pending, RestartOutcome.NOT_RESTARTED, logout=self._last_logout
+            )
+        if probe == "ended":
+            pending.session_ended = True
+            if not pending.seen_unreachable:
+                # Ended without the ONT seen down (it may have expired, or the
+                # ONT came back before the first probe): no order to rely on.
+                return self._conclude(pending, RestartOutcome.UNVERIFIED)
+            if not self._endpoint_pinned:
+                # Another device could answer at this address: no credentials.
+                return self._conclude(pending, RestartOutcome.UNVERIFIED)
+            return None
+        return self._wait(pending, 0)
+
+    async def _verification_login(self, pending: _PendingRestart) -> RestartCheck:
+        """The one verification login of a restart seen down and its session ended."""
+        self._pending_restart = None
+        outcome = RestartOutcome.UNVERIFIED
+        async with self._logged_in(verification=True) as entry:
+            self._check_identity(entry, pending.serial)
+            data, timing = await self._read(entry)
+            reregistered = _came_up_after(data, timing, pending.sent_at)
+            if reregistered is False:
+                outcome = RestartOutcome.NOT_RESTARTED
+            elif reregistered and timing is not None and timing[1] <= pending.deadline:
+                outcome = RestartOutcome.CONFIRMED
+            # Only a confirmed restart lets this login's clean logout settle
+            # the record.
+            self._action_pending = outcome is not RestartOutcome.CONFIRMED
+        logout = self._last_logout
+        return _check(
+            pending,
+            outcome,
             pon_reregistered=reregistered,
+            verification_login=True,
+            logout=logout,
+            settled=outcome is RestartOutcome.CONFIRMED
+            and logout is LogoutOutcome.CONFIRMED,
             data=data,
         )
 
-    async def _probe_restart(self, pending: _PendingRestart) -> bool | None:
-        """Return whether the restart's session ended (``None``: not known yet)."""
+    async def _probe_restart(self, pending: _PendingRestart) -> tuple[_Probe, str]:
+        """Ask for the device page with the restart's session; classify the answer."""
         layout, spec = pending.entry.layout, pending.entry.login
         try:
             answer = await self._exchange(
                 "GET", layout.device_path, cookie=pending.cookie
             )
         except HuaweiOntUnreachableError:
-            pending.seen_unreachable = True
-            return None
+            return "down", ""
         except HuaweiOntAnswerLostError as err:
-            if not err.answered:
-                pending.seen_unreachable = True
-            return None
+            return ("other" if err.answered else "down"), ""
         except HuaweiOntError as err:
             _LOGGER.debug("Restart check failed: %s", err)
-            return None
+            return "other", ""
         if (
             pending.baseline is not None
             and answer.body == pending.baseline
@@ -1381,10 +1537,10 @@ class HuaweiOntClient:
                 answer.status, answer.content_type, answer.body, spec.logged_out
             )
         ):
-            return True
+            return "ended", ""
         if answer.status == 200 and has_device_record(answer.text, layout):
-            return False
-        return None
+            return "open", answer.text
+        return "other", ""
 
     async def _end_restart_session(self, pending: _PendingRestart) -> None:
         """Log out the restart's session, which is still open (not settled)."""
@@ -1423,23 +1579,50 @@ def _check_value(action: ActionSpec, value: bool | None) -> None:
 
 
 def _came_up_after(
-    data: OntData, requested_at: float | None, sent_at: float
+    data: OntData, timing: tuple[float, float] | None, sent_at: float
 ) -> bool | None:
-    """Return whether the PON link came up after ``sent_at`` (``None``: unknown).
+    """Return whether the PON link came up after ``sent_at`` (``None``: not known).
 
-    ``LinkTime`` counts whole seconds up to a moment after the line page was
-    requested, so the link came up later than ``requested_at - LinkTime - 1``:
-    no tolerance towards an earlier registration.
+    ``LinkTime`` counts whole seconds up to a moment between the line page's
+    request and its answer (``timing``), so the link came up after
+    ``requested - LinkTime - 1`` and at the latest at ``received - LinkTime``.
+    ``True`` only when the earliest moment is after ``sent_at`` (a link time
+    shorter than the time since then), ``False`` only when the latest is
+    before it; an interval that straddles ``sent_at`` is not known. No
+    tolerance either way.
     """
     line = data.line
     if (
-        requested_at is None
+        timing is None
         or line is None
         or line.link_time is None
         or data.pon_state is not PonState.OPERATION
     ):
         return None
-    return requested_at - line.link_time - 1 >= sent_at
+    requested_at, received_at = timing
+    if requested_at - line.link_time - 1 >= sent_at:
+        return True
+    if received_at - line.link_time < sent_at:
+        return False
+    return None
+
+
+def _check(
+    pending: _PendingRestart, outcome: RestartOutcome, **details: object
+) -> RestartCheck:
+    """Return a check with the evidence ``pending`` gathered, plus ``details``."""
+    return RestartCheck(
+        outcome=outcome,
+        seen_unreachable=pending.seen_unreachable,
+        session_ended=pending.session_ended,
+        **details,  # type: ignore[arg-type]
+    )
+
+
+def _retrieve(task: asyncio.Future[ActionResult]) -> None:
+    """Retrieve a dispatch's error once its caller may be gone (no warning)."""
+    if not task.cancelled():
+        task.exception()
 
 
 def _proves_rejection(before: LoginPageInfo, after: LoginPageInfo) -> bool:

@@ -87,31 +87,51 @@ even after a confirmed logout. Undeclared actions, values that do not fit and
 a missing serial number raise `HuaweiOntActionUnavailableError` before
 anything is sent. If the caller is cancelled before the form may leave,
 nothing is posted; once it may have left, what it did is still recorded
-(`action_pending`, `restart_pending`).
+(`action_pending`, `restart_pending`, and `last_result` once the read-back
+established it, also when the caller is cancelled during the logout). An
+answer too large to read still counts as an answer: the read-back decides.
 
 A restart the ONT drops unanswered (the captured behavior) is `restarting`,
 which proves nothing yet: no logout is sent (`last_logout` is `restarted`),
 the guard stays unsettled, and the client sends no login until
 `verify_restart()` reaches a final outcome (`HuaweiOntRestartPendingError`).
-Each `verify_restart()` call is one step (`RestartCheck`): nothing is sent
-during the first three minutes (`restart_quiet`); then the device page is
-asked for with the restart's own session. `waiting`: the ONT does not answer
-(remembered as `seen_unreachable`) or answers something else, try again
-later. `not_restarted`: that session still works (it is logged out), or the
-PON link has been up since before the restart. Once the session gets exactly
-the recorded "not logged in" page, one verification login (covered by the
-restart's guard record, the guard is not asked again) checks the serial
-number and reads the ONT: `confirmed` when the PON link came up after the
-restart was sent, or, without a link time, when the ONT was seen down;
-`unverified` otherwise, or ten minutes (`restart_timeout`) after the
-restart. Only `confirmed` with a confirmed logout settles the guard.
+From the moment the form may leave the restart is pending and owns the
+session, also when the caller is cancelled (however often): the form's own
+task decides, and logs the session out only when the ONT answered the form
+(`unconfirmed`) or the form could not be sent.
+
+Each `verify_restart()` call is one step (`RestartCheck`, with
+`retry_after` for the next one). Nothing is sent for 40 seconds
+(`restart_probe_delay`); then the device page is asked for with the
+restart's own session, every 15 seconds (`restart_probe_interval`), and
+nothing else. `waiting`: the ONT does not answer (remembered as
+`seen_unreachable`), answers something else, or still serves that session
+within the first three minutes (it may not have gone down yet).
+`not_restarted`: that session still works after that or after an outage (it
+is logged out, but only if its page shows the expected serial number;
+otherwise `HuaweiOntWrongDeviceError` and nothing more is sent). Once the
+session gets exactly the recorded "not logged in" page (`session_ended`):
+`unverified` without a login unless the ONT was seen down before **and** the
+caller pinned the endpoint (`endpoint_pinned=True`: HTTPS pinned to the
+ONT's certificate; over plain HTTP another device could answer at the
+address). Otherwise one verification login, not before three minutes
+(`restart_login_delay`), covered by the restart's guard record (the guard is
+not asked again; a proven rejection is reported with
+`rejected(settle=False)`), checks the serial number and reads the ONT:
+`confirmed` when the PON link time is shorter than the time since the form
+was sent and was read before the deadline, `not_restarted` when the link
+has been up since before it, `unverified` otherwise (no link time, or too
+close to call), or ten minutes (`restart_timeout`) after the restart.
+`settled` (separate from the outcome) says whether the guard was told: only
+`confirmed` with a confirmed logout. A caller that stops verifying calls
+`abandon_restart()`: nothing is sent, the outcome is `unverified`.
 
 ```python
 result = await client.perform("restart", expected_serial=SERIAL)
 if result.outcome is ActionOutcome.RESTARTING:
     while (check := await client.verify_restart()).outcome is RestartOutcome.WAITING:
-        await asyncio.sleep(30)
-    print(check.outcome, check.session_ended, check.pon_reregistered)
+        await asyncio.sleep(check.retry_after or 15)
+    print(check.outcome, check.seen_unreachable, check.session_ended, check.settled)
 ```
 
 ### Supported devices

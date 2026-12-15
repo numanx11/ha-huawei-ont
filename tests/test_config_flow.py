@@ -444,6 +444,36 @@ async def test_user_flow_during_a_restart_pause(
     assert runtime.restart is None
 
 
+async def test_certificate_probe_waits_for_a_restart_action(
+    hass: HomeAssistant, mock_client: MagicMock
+) -> None:
+    """A restart action holds the lock and starts the pause before releasing it."""
+    runtime = await async_get_runtime(hass)
+    result = await _start(hass)
+    with patch(
+        "custom_components.huawei_ont_monitor.config_flow.certificate_fingerprint"
+    ) as probe:
+        async with runtime.lock:
+            flow = hass.async_create_task(
+                hass.config_entries.flow.async_configure(
+                    result["flow_id"],
+                    {
+                        **USER_INPUT,
+                        CONF_URL: "https://192.168.100.1",
+                        CONF_ALLOW_HTTP: False,
+                    },
+                )
+            )
+            for _ in range(5):
+                await asyncio.sleep(0)
+            probe.assert_not_called()
+            pause = runtime.begin_restart("entry1", None)
+        result = await flow
+    assert result["errors"] == {"base": "restarting"}
+    probe.assert_not_called()
+    runtime.end_restart(pause)
+
+
 async def test_concurrent_user_flows_log_in_once(
     hass: HomeAssistant, mock_client: MagicMock, ont_data: OntData
 ) -> None:

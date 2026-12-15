@@ -217,6 +217,8 @@ class HN8010Ts:
         self.page_token: str | None = None
         self.apm = "0"
         self.led = "0"
+        self.device_page = DEVICE_PAGE
+        """What this peer's device page shows (another ONT may answer here)."""
         self.log: list[Arrival] = []
         self.faults: dict[tuple[str, ProbePhase | None], deque[Fault]] = defaultdict(
             deque
@@ -319,7 +321,7 @@ class HN8010Ts:
                 )
             )
         pages = {
-            DEVICE: DEVICE_PAGE,
+            DEVICE: self.device_page,
             OPTIC: OPTIC_PAGE,
             "/index.asp": sized(
                 "<html><head></head><body>HN8010Ts</body></html>", 51000
