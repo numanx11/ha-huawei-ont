@@ -1,5 +1,7 @@
 # Huawei ONT for Home Assistant
 
+[![GitHub release](https://img.shields.io/github/v/release/numanx11/ha-huawei-ont)](https://github.com/numanx11/ha-huawei-ont/releases/latest)
+[![HACS Default](https://img.shields.io/badge/HACS-Default-41BDF5.svg)](https://hacs.xyz)
 [![Validate](https://github.com/numanx11/ha-huawei-ont/actions/workflows/validate.yml/badge.svg)](https://github.com/numanx11/ha-huawei-ont/actions/workflows/validate.yml)
 [![CI](https://github.com/numanx11/ha-huawei-ont/actions/workflows/ci.yml/badge.svg)](https://github.com/numanx11/ha-huawei-ont/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -128,31 +130,39 @@ capture.
 Home Assistant **2026.12.2** or newer is required (the release the tests run
 on).
 
-### Marketplace (HACS) custom repository
+### Marketplace (HACS)
+
+[![Open your Home Assistant instance and open this repository in the Marketplace.](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=numanx11&repository=ha-huawei-ont&category=integration)
 
 Since Home Assistant 2026.11, HACS is built into Home Assistant as the
-**Marketplace**; a separately installed HACS is taken over by it. Until this
-integration is listed in the Marketplace catalog, add it as a **custom
-repository**:
+**Marketplace**; a separately installed HACS is taken over by it. The
+integration is in the Marketplace's default catalog:
 
-1. Open **Settings → Marketplace** (the address `/marketplace` of your Home
-   Assistant; the old HACS address `/hacs` leads there too). The first time,
-   read and accept the Marketplace's warning.
-2. Custom repositories need a GitHub account connected to the Marketplace (the
+1. Open the integration with the button above, or open **Settings →
+   Marketplace** (the old HACS address `/hacs` leads there too) and search for
+   **Huawei ONT**. The first time, read and accept the Marketplace's warning.
+2. Open **Huawei ONT (GPON / XGS-PON optical monitoring)** and install it
+   (**Install** in the Marketplace, **Download** in older HACS wording).
+3. Restart Home Assistant: the repair *Restart required for …* under
+   **Settings → Repairs** has a **Restart** button.
+
+Menu names can differ between Home Assistant and HACS versions. Updates then
+show up as an update entity like any other Marketplace content.
+
+#### Fallback: add it as a custom repository
+
+If the search does not find the integration (for example while your
+Marketplace has not refreshed its catalog yet), add the repository yourself:
+
+1. Custom repositories need a GitHub account connected to the Marketplace (the
    connection only reads public information). If the Marketplace asks for
    one: **Settings → Devices & services → Marketplace → ⋮ → Reconfigure**
    (*Connect GitHub*), open the GitHub page it shows and enter the code.
-3. In the Marketplace, open the **⋮** menu (top right) → **Custom
+2. In the Marketplace, open the **⋮** menu (top right) → **Custom
    repositories**, enter `https://github.com/numanx11/ha-huawei-ont` and pick
    the type (category) **Integration**.
-4. Open **Huawei ONT (GPON / XGS-PON optical monitoring)** and install it
-   (**Install** in the Marketplace, **Download** in older HACS wording).
-5. Restart Home Assistant: the repair *Restart required for …* under
-   **Settings → Repairs** has a **Restart** button.
-
-Menu names can differ between Home Assistant and HACS versions; what matters
-is the repository URL and the type *Integration*. Updates then show up as an
-update entity like any other Marketplace content.
+3. Continue with steps 2 and 3 above. What matters here is the repository
+   URL and the type *Integration*.
 
 ### Manual
 

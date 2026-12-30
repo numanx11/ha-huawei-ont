@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **README:** the installation now starts from the Marketplace (HACS)
+  catalog, where the integration is listed since 2026-12-28: an "Open in Home
+  Assistant" button (My Home Assistant `marketplace_repository` link) or a
+  search for "Huawei ONT". Adding it as a custom repository is kept as the
+  fallback. New HACS Default and latest-release badges.
+
 ## [0.2.0] - 2026-12-15
 
 The **Restart** button is verified live on the HN8010Ts (over plain
