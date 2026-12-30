@@ -1,4 +1,8 @@
 # Test requirements. pytest-homeassistant pins the Home Assistant release the
 # tests run against; keep it in step with hacs.json's minimum version.
-pytest-homeassistant==2026.12.2
+# The [bluetooth] extra pins the Bluetooth stack to that release's versions:
+# the plugin's autouse fixtures patch habluetooth, and Home Assistant itself
+# only asks for habluetooth>=4.0, so without the extra a newer habluetooth
+# (10.0 dropped habluetooth.util.recover_adapter) breaks every test at setup.
+pytest-homeassistant[bluetooth]==2026.12.2
 pytest-cov==7.1.0
